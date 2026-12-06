@@ -2,11 +2,14 @@
 """Hosted entrypoint for the Document Signer MCP server.
 
 Same tools as document_signer_mcp.py, packaged for a public host (e.g. Render):
-- streamable HTTP on $PORT, bound to 0.0.0.0
-- every request must carry Authorization: Bearer $MCP_HTTP_TOKEN
+- MCP over streamable HTTP at /mcp on $PORT, bound to 0.0.0.0
+- every /mcp request must carry Authorization: Bearer $MCP_HTTP_TOKEN
 - DNS-rebinding protection stays ON, with $MCP_ALLOWED_HOSTS (comma-separated)
   added to the allowed Host values, plus loopback for health checks
 - tool paths stay confined to $MCP_WORKDIR (enforced by document_signer_mcp)
+- a private file portal (portal.py) at /files lets the owner upload PDFs,
+  download results and delete files; uploads auto-delete after 1 hour
+- one extra hosted-only tool, list_files, shows what the tools can open
 
 The stdio / Claude Desktop entrypoint (server.py) is unaffected.
 """
@@ -17,13 +20,37 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 TOKEN = os.environ.get("MCP_HTTP_TOKEN", "")
 if not TOKEN:
     sys.exit("MCP_HTTP_TOKEN is required for hosted mode")
+if not os.environ.get("PORTAL_PASSWORD") or not os.environ.get("PORTAL_SECRET"):
+    sys.exit("PORTAL_PASSWORD and PORTAL_SECRET are required for hosted mode")
 
 ALLOWED = [h.strip() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
 if not ALLOWED:
     sys.exit("MCP_ALLOWED_HOSTS is required for hosted mode (comma-separated hostnames)")
 
 import document_signer_mcp as dsm
+import portal
 from mcp.server.transport_security import TransportSecuritySettings
+
+
+@dsm.mcp.tool()
+def list_files() -> str:
+    """List every file the PDF tools can open on this server — the bundled
+    demo files plus anything the owner uploaded through the file portal —
+    with the exact path to pass to pdf_info / sign_pdf / merge_pdfs /
+    split_pdf, each file's size, and how long until uploads auto-delete."""
+    lines = []
+    workdir = os.environ.get("MCP_WORKDIR", "")
+    prefix = portal.DISPLAY_PREFIX
+    if workdir and os.path.isdir(workdir):
+        for name in sorted(os.listdir(workdir)):
+            path = os.path.join(workdir, name)
+            if os.path.isfile(path):
+                lines.append(f"{prefix}/{name} ({os.path.getsize(path) // 1024} KB, demo file)")
+    for f in portal.list_uploads():
+        left = max(0, 60 - f["age_min"])
+        lines.append(f"{f['tool_path']} ({f['size'] // 1024} KB, uploaded, auto-deletes in ~{left} min)")
+    return "\n".join(lines) if lines else "No files available."
+
 
 dsm.mcp.settings.transport_security = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
@@ -34,16 +61,37 @@ dsm.mcp.settings.host = "0.0.0.0"
 dsm.mcp.settings.port = int(os.environ.get("PORT", "10000"))
 
 import uvicorn
-from starlette.middleware.base import BaseHTTPMiddleware
+from contextlib import asynccontextmanager
+from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
+from starlette.routing import Mount
 
-app = dsm.mcp.streamable_http_app()
+mcp_app = dsm.mcp.streamable_http_app()
 
-class BearerGate(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        if request.headers.get("authorization") != f"Bearer {TOKEN}":
-            return PlainTextResponse("unauthorized", status_code=401)
-        return await call_next(request)
 
+@asynccontextmanager
+async def lifespan(app):
+    async with mcp_app.router.lifespan_context(app):
+        yield
+
+
+class BearerGate:
+    """Pure-ASGI gate: only /mcp traffic needs the bearer token."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
+            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            if headers.get("authorization") != f"Bearer {TOKEN}":
+                resp = PlainTextResponse("unauthorized", status_code=401)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app = Starlette(routes=[*portal.portal_routes(), Mount("/", app=mcp_app)], lifespan=lifespan)
 app.add_middleware(BearerGate)
-uvicorn.run(app, host="0.0.0.0", port=dsm.mcp.settings.port, log_level="info")
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=dsm.mcp.settings.port, log_level="info")
