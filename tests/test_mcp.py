@@ -13,7 +13,8 @@ from pypdf import PdfReader
 from reportlab.pdfgen import canvas
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WORK = os.path.join(HERE, "work")
+import tempfile
+WORK = tempfile.mkdtemp(prefix="dsigner-test-")
 SERVER = os.path.join(HERE, "..", "server.py")
 
 
@@ -85,6 +86,36 @@ async def main():
             })
             print("split_pdf:", r.content[0].text)
             assert len(PdfReader(part).pages) == 2
+
+            # an existing output must never be silently overwritten
+            r = await session.call_tool("sign_pdf", {
+                "input_path": src, "output_path": signed, "name": "Zee Lalani",
+            })
+            print("sign_pdf overwrite-existing:", r.content[0].text)
+            assert r.isError and "already exists" in r.content[0].text
+
+            # a hard link to the input is still the input — refuse it
+            link = os.path.join(WORK, "contract-link.pdf")
+            os.link(src, link)
+            r = await session.call_tool("sign_pdf", {
+                "input_path": src, "output_path": link, "name": "Zee Lalani",
+            })
+            print("sign_pdf hard-link guard:", r.content[0].text)
+            assert r.isError and "hard link" in r.content[0].text
+
+            # split every page into a directory, then refuse to do it again
+            pages_dir = os.path.join(WORK, "pages")
+            r = await session.call_tool("split_pdf", {
+                "input_path": src, "output_path": pages_dir, "each": True,
+            })
+            print("split_pdf each:", r.content[0].text)
+            assert not r.isError and "Split 3 pages" in r.content[0].text
+            assert len(os.listdir(pages_dir)) == 3
+            r = await session.call_tool("split_pdf", {
+                "input_path": src, "output_path": pages_dir, "each": True,
+            })
+            print("split_pdf each overwrite guard:", r.content[0].text)
+            assert r.isError and "already exists" in r.content[0].text
 
     print("ALL MCP TESTS PASSED")
 

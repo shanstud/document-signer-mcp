@@ -8,7 +8,14 @@ nothing is uploaded to Document Signer or any third party.
 Transports:
   stdio (default)        for Claude Desktop, Claude Code, Cursor, VS Code, Muse
   streamable HTTP        for remote connectors (e.g. ChatGPT) once hosted:
-      python3 server.py --http            # listens on 0.0.0.0:$PORT (default 8000), path /mcp
+      python3 server.py --http            # path /mcp on $PORT (default 8000);
+                                          # loopback-only unless MCP_HTTP_TOKEN is set
+
+Environment:
+  MCP_HTTP_TOKEN   bearer token required on every HTTP request when set;
+                   without it, HTTP mode refuses to bind beyond localhost
+  MCP_HTTP_HOST    bind host for HTTP mode (default 127.0.0.1, or 0.0.0.0 with a token)
+  MCP_WORKDIR      if set, every tool path must resolve inside this directory
 
 Requires: pip install -r requirements.txt
 """
@@ -24,11 +31,36 @@ from pypdf import PdfReader, PdfWriter
 mcp = FastMCP("document-signer")
 
 
+_WORKDIR = os.environ.get("MCP_WORKDIR", "")
+
+
+def _within_workdir(path: str) -> None:
+    if not _WORKDIR:
+        return
+    root = os.path.realpath(_WORKDIR)
+    if os.path.commonpath([os.path.realpath(path), root]) != root:
+        raise ValueError(f"Path is outside the allowed working directory ({root}): {path}")
+
+
+def _check_new_output(input_path: str, output_path: str) -> None:
+    """The output must be a genuinely new file: never the input (by path or by
+    hard link), and never an existing file that would be silently overwritten."""
+    _within_workdir(output_path)
+    if os.path.realpath(input_path) == os.path.realpath(output_path):
+        raise ValueError("Output must differ from the input — the original is never overwritten.")
+    if os.path.exists(output_path):
+        if os.path.isfile(output_path) and os.path.samefile(input_path, output_path):
+            raise ValueError("Output is the same file as the input (hard link) — "
+                             "the original is never overwritten.")
+        raise ValueError(f"Output file already exists and will not be overwritten: "
+                         f"{output_path} — pick a new output name.")
+
+
 def _check_paths(input_path: str, output_path: str) -> None:
     if not os.path.isfile(input_path):
         raise ValueError(f"Input file not found: {input_path}")
-    if os.path.realpath(input_path) == os.path.realpath(output_path):
-        raise ValueError("Output must differ from the input — the original is never overwritten.")
+    _within_workdir(input_path)
+    _check_new_output(input_path, output_path)
 
 
 def _open_reader(path: str) -> PdfReader:
@@ -99,6 +131,10 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
 
     pg = reader.pages[page_idx]
     page_w, page_h = float(pg.mediabox.width), float(pg.mediabox.height)
+    if pg.rotation % 180 == 90:
+        # A 90/270-degree rotated page displays with width and height swapped;
+        # place against the displayed size.
+        page_w, page_h = page_h, page_w
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(page_w, page_h))
@@ -130,6 +166,11 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
         px = float(x)
     if y >= 0:
         py = float(y)
+    # Keep the signature fully on the page, whatever was requested.
+    w = min(w, page_w)
+    h = min(h, page_h)
+    px = min(max(px, 0.0), page_w - w)
+    py = min(max(py, 0.0), page_h - h)
 
     if signature_image:
         c.drawImage(signature_image, px, py, width=w, height=h, mask="auto", preserveAspectRatio=True)
@@ -178,16 +219,26 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
 
     pages: ranges like "1-3,5" (1-based). Or set each=True to save every page
     as its own PDF — then output_path is a directory."""
-    _check_paths(input_path, output_path) if not each else None
+    if each:
+        if not os.path.isfile(input_path):
+            raise ValueError(f"Input file not found: {input_path}")
+        _within_workdir(input_path)
+        _within_workdir(output_path)
+    else:
+        _check_paths(input_path, output_path)
     reader = _open_reader(input_path)
     total = len(reader.pages)
     if each:
-        os.makedirs(output_path, exist_ok=True)
         base = os.path.splitext(os.path.basename(input_path))[0]
-        for i, page in enumerate(reader.pages, 1):
+        targets = [os.path.join(output_path, f"{base}-page-{i}.pdf")
+                   for i in range(1, total + 1)]
+        for target in targets:
+            _check_new_output(input_path, target)
+        os.makedirs(output_path, exist_ok=True)
+        for target, page in zip(targets, reader.pages):
             w = PdfWriter()
             w.add_page(page)
-            with open(os.path.join(output_path, f"{base}-page-{i}.pdf"), "wb") as f:
+            with open(target, "wb") as f:
                 w.write(f)
         return f"Split {total} pages -> {output_path}/"
     if not pages:
@@ -219,7 +270,9 @@ def main():
     if args.http:
         port = int(os.environ.get("PORT", "8000"))
         token = os.environ.get("MCP_HTTP_TOKEN", "")
+        host = os.environ.get("MCP_HTTP_HOST", "")
         if token:
+            host = host or "0.0.0.0"
             import uvicorn
             from starlette.middleware.base import BaseHTTPMiddleware
             from starlette.responses import JSONResponse
@@ -232,12 +285,16 @@ def main():
 
             app = mcp.streamable_http_app()
             app.add_middleware(_Auth)
-            uvicorn.run(app, host="0.0.0.0", port=port)
+            uvicorn.run(app, host=host, port=port)
         else:
-            print("WARNING: HTTP mode without MCP_HTTP_TOKEN — anyone who can reach "
-                  "this port can operate on files on this machine. Set MCP_HTTP_TOKEN "
-                  "before exposing it beyond localhost.", file=sys.stderr)
-            mcp.settings.host = "0.0.0.0"
+            host = host or "127.0.0.1"
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                raise SystemExit(
+                    f"Refusing to bind {host} without MCP_HTTP_TOKEN — set a token "
+                    "before exposing this server beyond this machine.")
+            print("HTTP mode without MCP_HTTP_TOKEN — bound to this machine only "
+                  "(loopback). Set MCP_HTTP_TOKEN to expose it.", file=sys.stderr)
+            mcp.settings.host = host
             mcp.settings.port = port
             mcp.run(transport="streamable-http")
     else:
