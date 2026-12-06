@@ -203,7 +203,7 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
     return f"Extracted pages {pages} -> {output_path}"
 
 
-if __name__ == "__main__":
+def main():
     ap = argparse.ArgumentParser(description="Document Signer MCP server")
     ap.add_argument("--http", action="store_true",
                     help="serve over streamable HTTP (for remote connectors) instead of stdio")
@@ -214,3 +214,7 @@ if __name__ == "__main__":
         mcp.run(transport="streamable-http")
     else:
         mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
