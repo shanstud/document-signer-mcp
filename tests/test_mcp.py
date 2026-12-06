@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""End-to-end test: drive the Document Signer MCP server over stdio like a
+real MCP client (Claude Desktop / Claude Code style), and exercise every tool."""
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from pypdf import PdfReader
+from reportlab.pdfgen import canvas
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = os.path.join(HERE, "work")
+SERVER = os.path.join(HERE, "..", "server.py")
+
+
+def make_pdf(path, pages):
+    c = canvas.Canvas(path)
+    for i in range(1, pages + 1):
+        c.drawString(72, 720, f"Test document — page {i}")
+        c.showPage()
+    c.save()
+
+
+async def main():
+    os.makedirs(WORK, exist_ok=True)
+    src = os.path.join(WORK, "contract.pdf")
+    make_pdf(src, 3)
+
+    params = StdioServerParameters(command=sys.executable, args=[SERVER])
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            tools = await session.list_tools()
+            names = sorted(t.name for t in tools.tools)
+            print("tools:", names)
+            assert names == ["merge_pdfs", "pdf_info", "sign_pdf", "split_pdf"], names
+
+            r = await session.call_tool("pdf_info", {"input_path": src})
+            print("pdf_info:", r.content[0].text.splitlines()[0])
+            assert "3 page(s)" in r.content[0].text
+
+            signed = os.path.join(WORK, "contract-signed.pdf")
+            r = await session.call_tool("sign_pdf", {
+                "input_path": src, "output_path": signed,
+                "name": "Zee Lalani", "add_date": True,
+            })
+            print("sign_pdf:", r.content[0].text)
+            assert not r.isError
+            assert len(PdfReader(signed).pages) == 3
+            assert os.path.getsize(signed) > os.path.getsize(src)
+
+            # safety: overwriting the original must be refused
+            r = await session.call_tool("sign_pdf", {
+                "input_path": src, "output_path": src, "name": "Zee Lalani",
+            })
+            assert r.isError, "overwrite of the original was not refused"
+            print("sign_pdf overwrite guard: refused as required")
+
+            merged = os.path.join(WORK, "merged.pdf")
+            r = await session.call_tool("merge_pdfs", {
+                "input_paths": [src, signed], "output_path": merged,
+            })
+            print("merge_pdfs:", r.content[0].text)
+            assert len(PdfReader(merged).pages) == 6
+
+            part = os.path.join(WORK, "part.pdf")
+            r = await session.call_tool("split_pdf", {
+                "input_path": src, "output_path": part, "pages": "1-2",
+            })
+            print("split_pdf:", r.content[0].text)
+            assert len(PdfReader(part).pages) == 2
+
+    print("ALL MCP TESTS PASSED")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
