@@ -4,6 +4,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY document_signer_mcp.py server.py ./
+RUN useradd --create-home appuser
+USER appuser
 ENV PORT=8000
 EXPOSE 8000
 ENTRYPOINT ["python", "server.py"]
