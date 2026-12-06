@@ -61,6 +61,8 @@ docker build -t document-signer-mcp . && docker run -p 8000:8000 document-signer
 Deploy the Docker image to your host of choice (Fly.io, Render, Railway, a VPS…), then in ChatGPT: **Settings → Connectors → Create** and paste your endpoint, e.g. `https://your-host.example/mcp`. The same URL works for any client that supports remote MCP servers.
 
 > ⚠️ A remotely hosted instance processes files on that host. For the original Document Signer privacy promise — *your document never leaves your device* — run the server locally (stdio) or on a machine you control.
+>
+> Note on AI hosts: the tools process files on the machine running this server and send nothing to Document Signer. But if your AI assistant itself is cloud-hosted, a document you hand it may pass through that assistant's cloud environment — for documents that must never leave your machine, use a local assistant setup or the browser app at https://shanstud.github.io/document-signer/.
 
 ## Tests
 
