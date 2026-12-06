@@ -44,6 +44,17 @@ async def main():
             print("pdf_info:", r.content[0].text.splitlines()[0])
             assert "3 page(s)" in r.content[0].text
 
+            # pdf_info must REPORT an encrypted PDF, not fail on it
+            from pypdf import PdfWriter as _W
+            enc = os.path.join(WORK, "secret.pdf")
+            _w = _W(clone_from=src)
+            _w.encrypt("hunter2")
+            with open(enc, "wb") as _f:
+                _w.write(_f)
+            r = await session.call_tool("pdf_info", {"input_path": enc})
+            print("pdf_info (encrypted):", r.content[0].text.splitlines()[0])
+            assert not r.isError and "encrypted: True" in r.content[0].text
+
             signed = os.path.join(WORK, "contract-signed.pdf")
             r = await session.call_tool("sign_pdf", {
                 "input_path": src, "output_path": signed,
