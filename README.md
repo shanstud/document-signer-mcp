@@ -1,6 +1,8 @@
 # Document Signer MCP — sign PDFs from any AI assistant
 
-An MCP server (connector) that lets an AI assistant **sign, merge and split PDFs locally** — no Docusign account, no envelopes, no subscription, and documents are never uploaded to a third party. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
+<!-- mcp-name: io.github.shanstud/document-signer -->
+
+An MCP server (connector) that lets an MCP-compatible AI assistant **sign, merge and split PDFs locally** — no Docusign account, no envelopes, no subscription, and documents are never uploaded to a third party. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
 
 Free and open source (MIT).
 
@@ -15,7 +17,7 @@ Free and open source (MIT).
 
 **Safety built in:** the `sign_pdf` tool instructs the assistant to confirm the document, the signer and the placement with you before signing, and refuses to overwrite the original file. Encrypted PDFs are not supported.
 
-**Honest limits:** this places a *visual* signature, like signing a printed page. It is not a certified digital signature and provides no identity verification or audit trail. If your situation legally requires those, use a full e-signature service.
+**Honest limits:** signing a PDF that already carries a certified digital signature will invalidate that signature. This tool places a *visual* signature, like signing a printed page. It is not a certified digital signature and provides no identity verification or audit trail. If your situation legally requires those, use a full e-signature service.
 
 ## Quick start (local — Claude Desktop, Claude Code, Cursor, VS Code…)
 
@@ -60,9 +62,9 @@ docker build -t document-signer-mcp . && docker run -p 8000:8000 document-signer
 
 Deploy the Docker image to your host of choice (Fly.io, Render, Railway, a VPS…), then in ChatGPT: **Settings → Connectors → Create** and paste your endpoint, e.g. `https://your-host.example/mcp`. The same URL works for any client that supports remote MCP servers.
 
-> ⚠️ A remotely hosted instance processes files on that host. For the original Document Signer privacy promise — *your document never leaves your device* — run the server locally (stdio) or on a machine you control.
+> ⚠️ **Security — read before exposing the HTTP mode:** the tools read and write files **by path on the machine running the server**. Never expose this server to a network without authentication: set the environment variable `MCP_HTTP_TOKEN` to a long random secret and the server will require it as a bearer token on every request (clients must send `Authorization: Bearer <token>`). Without it, the server prints a warning at startup. Even with a token, prefer running it locally (stdio) or on a machine you control, behind your own network controls.
 >
-> Note on AI hosts: the tools process files on the machine running this server and send nothing to Document Signer. But if your AI assistant itself is cloud-hosted, a document you hand it may pass through that assistant's cloud environment — for documents that must never leave your machine, use a local assistant setup or the browser app at https://shanstud.github.io/document-signer/.
+> ⚠️ A remotely hosted instance processes files on that host. For the original Document Signer privacy promise — *your document never leaves your device* — run the server locally (stdio) or on a machine you control.
 
 ## Tests
 

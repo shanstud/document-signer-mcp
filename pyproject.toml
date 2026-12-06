@@ -19,11 +19,11 @@ dependencies = [
 ]
 
 [project.scripts]
-document-signer-mcp = "server:main"
+document-signer-mcp = "document_signer_mcp:main"
 
 [project.urls]
 Homepage = "https://shanstud.github.io/document-signer/"
 Repository = "https://github.com/shanstud/document-signer-mcp"
 
 [tool.setuptools]
-py-modules = ["server"]
+py-modules = ["document_signer_mcp"]
