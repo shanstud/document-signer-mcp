@@ -33,3 +33,7 @@ jobs:
         run: python tests/test_multiuser.py
       - name: Round-5 suite (fit-to-line, date anchor, preview, spots, initials, summary)
         run: python tests/test_round5.py
+      - name: Round-5b suite (smart date defaults, timezone chain)
+        run: python tests/test_round5b.py
+      - name: Round-5b suite (auto date anchor, DS_DEFAULT_TZ chain)
+        run: python tests/test_round5b.py
