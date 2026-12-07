@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.shanstud/document-signer -->
 
-**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://documentsigner.online), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
+**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
 
 Free and open source (MIT).
 
@@ -26,9 +26,9 @@ There are two ways to run this server, and they are **not** the same on privacy.
 | Getting results back | Files written next to your originals | Tool results include a download link for the finished file |
 | File retention | Your files, your disk | Uploads and results auto-delete within 1 hour |
 | Best for | The original Document Signer promise: *your document never leaves your device* | Using the connector in the cloud with nothing to install — bring your own free key |
-| Access | Runs on your machine | A free personal key from the [key page](https://document-signer-mcp.onrender.com/get-key) — your files are private to your key |
+| Access | Runs on your machine | A free personal key from the [key page](https://mcp.documentsigner.online/get-key) — your files are private to your key |
 
-**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://document-signer-mcp.onrender.com/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://document-signer-mcp.onrender.com/mcp`; API key = your key), then upload PDFs at the [files page](https://document-signer-mcp.onrender.com/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
+**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://mcp.documentsigner.online/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://mcp.documentsigner.online/mcp`; API key = your key), then upload PDFs at the [files page](https://mcp.documentsigner.online/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
 
 One honest qualification for the local mode: PDF processing happens on your machine. What you type to your AI assistant is handled by your AI provider as usual.
 
@@ -43,7 +43,6 @@ One honest qualification for the local mode: PDF processing happens on your mach
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
-| `list_files` | Lists the files in the user's hosted workspace. |
 
 **Safety built in:** the `sign_pdf` tool instructs the assistant to confirm the document, the signer and the placement with you before signing, and refuses to overwrite the original file. Encrypted PDFs are not supported.
 
