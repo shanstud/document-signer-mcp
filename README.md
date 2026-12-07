@@ -43,6 +43,7 @@ One honest qualification for the local mode: PDF processing happens on your mach
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
+| `list_files` | Lists the files in the user's hosted workspace. |
 
 **Safety built in:** the `sign_pdf` tool instructs the assistant to confirm the document, the signer and the placement with you before signing, and refuses to overwrite the original file. Encrypted PDFs are not supported.
 
