@@ -26,9 +26,20 @@ import os
 import sys
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import Icon
 from pypdf import PdfReader, PdfWriter
 
-mcp = FastMCP("document-signer")
+mcp = FastMCP(
+    "document-signer",
+    website_url="https://shanstud.github.io/document-signer/",
+    icons=[
+        Icon(
+            src="https://shanstud.github.io/document-signer/icon-512.png",
+            mimeType="image/png",
+            sizes=["512x512"],
+        )
+    ],
+)
 
 
 _WORKDIR = os.environ.get("MCP_WORKDIR", "")
