@@ -55,7 +55,7 @@ if not ALLOWED:
 
 # Tool results carry a public download URL for the finished file (served by
 # the /d route below) so chat users can actually get their signed PDF back.
-os.environ.setdefault("MCP_PUBLIC_BASE_URL", "https://document-signer-mcp.onrender.com")
+os.environ.setdefault("MCP_PUBLIC_BASE_URL", "https://mcp.documentsigner.online")
 PUBLIC_BASE = os.environ["MCP_PUBLIC_BASE_URL"].rstrip("/")
 
 import document_signer_mcp as dsm
@@ -154,7 +154,7 @@ a{color:#1e40af}</style></head>
 <body><h1>This download link has expired</h1>
 <div class="card"><p>Hosted files are deleted one hour after they are created
 &mdash; ask your assistant to create the file again.</p>
-<p><a href="https://shanstud.github.io/document-signer/">Document Signer home</a></p></div>
+<p><a href="https://documentsigner.online/">Document Signer home</a></p></div>
 </body></html>"""
 
 
@@ -254,12 +254,17 @@ _KEY_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Document Signer — get your free key</title>
 <style>body{{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#1c2430}}
-h1{{font-size:1.3rem}} .card{{border:1px solid #d5dbe3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}}
+.logo{{width:72px;height:72px}}
+h1{{font-size:1.3rem;margin-top:.6rem}} .card{{border:1px solid #d5dbe3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}}
 code{{background:#f0f2f5;padding:.1rem .3rem;border-radius:4px;word-break:break-all}}
 .keybox{{background:#0f1f38;color:#fff;padding:.8rem;border-radius:8px;font-size:1.05rem;word-break:break-all}}
-button{{cursor:pointer;padding:.5rem 1rem}} input{{width:100%;padding:.5rem;margin:.4rem 0;box-sizing:border-box}}
+button{{cursor:pointer;padding:.6rem 1.2rem;background:#0f1f38;color:#fff;border:none;border-radius:8px;font-weight:600;font-size:1rem}}
+button:hover{{opacity:.92}}
+input{{width:100%;padding:.5rem;margin:.4rem 0;box-sizing:border-box;border:1px solid #d5dbe3;border-radius:6px;font-size:1rem}}
+a{{color:#1e40af}}
 .note{{font-size:.85rem;color:#68707c}} .err{{color:#b3261e}} li{{margin:.35rem 0}}</style></head>
-<body><h1>Document Signer — get your free key</h1>{body}</body></html>"""
+<body><img class="logo" src="https://documentsigner.online/icon-512.png" alt="Document Signer logo">
+<h1>Document Signer — get your free key</h1>{body}</body></html>"""
 
 _issue_hits: dict = {}
 ISSUE_LIMIT_PER_HOUR = 10
@@ -287,7 +292,7 @@ async def get_key_page(request: Request):
     <button type="submit">Get my free key</button></form>
     <p class="note">Your name and email are used only to issue and administer your
     key — never sold, never used for marketing. Details:
-    <a href="https://shanstud.github.io/document-signer/privacy/">Privacy &amp; terms</a>.</p>
+    <a href="https://documentsigner.online/privacy/">Privacy &amp; terms</a>.</p>
     <p class="note">Your key is private to you: your files live in your own workspace,
     are processed on the server, and are automatically deleted one hour after creation.
     One honest exception: a download link for a finished file can be opened by anyone
@@ -335,7 +340,7 @@ async def get_key_issue(request: Request):
     can be opened by anyone who has the link until they expire (one hour) — share
     them the way you would share the file itself. Keep the key secret — anyone
     with it can use your workspace. Prefer zero upload? The
-    <a href="https://shanstud.github.io/document-signer/">browser version</a> and the
+    <a href="https://documentsigner.online/">browser version</a> and the
     local Claude Desktop bundle never upload anything.</p></div>"""
     resp = HTMLResponse(_KEY_PAGE.format(body=body))
     resp.headers["Cache-Control"] = "no-store"
@@ -360,13 +365,13 @@ a.btn.primary{background:#1d9e57}
 a.btn:hover{opacity:.92}
 .note{font-size:.85rem;color:#68707c;margin-top:1.4rem}</style></head>
 <body>
-<img class="logo" src="https://shanstud.github.io/document-signer/icon-512.png" alt="Document Signer logo">
+<img class="logo" src="https://documentsigner.online/icon-512.png" alt="Document Signer logo">
 <h1>Document Signer</h1>
 <p class="tagline">Sign and fill PDFs with your AI assistant &mdash; free.</p>
 <div class="btns">
 <a class="btn primary" href="/get-key">Get your free key</a>
 <a class="btn" href="/files">Your files</a>
-<a class="btn" href="https://shanstud.github.io/document-signer">Main site</a>
+<a class="btn" href="https://documentsigner.online">Main site</a>
 </div>
 <p class="note">Your files are private to your key, processed on the server,
 and automatically deleted one hour after creation. Download links for finished

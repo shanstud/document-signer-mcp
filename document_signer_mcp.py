@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Document Signer MCP server — sign, fill forms, merge and split PDFs as a connector.
 
-The connector version of Document Signer (https://shanstud.github.io/document-signer/).
+The connector version of Document Signer (https://documentsigner.online/).
 Every tool runs locally against files on the machine running this server —
 nothing is uploaded to Document Signer or any third party.
 
@@ -44,10 +44,10 @@ from pypdf.generic import ArrayObject, NameObject
 
 mcp = FastMCP(
     "document-signer",
-    website_url="https://shanstud.github.io/document-signer/",
+    website_url="https://documentsigner.online/",
     icons=[
         Icon(
-            src="https://shanstud.github.io/document-signer/icon-512.png",
+            src="https://documentsigner.online/icon-512.png",
             mimeType="image/png",
             sizes=["512x512"],
         )
