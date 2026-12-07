@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.shanstud/document-signer -->
 
-**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
+**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer]https://documentsigner.online), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
 
 Free and open source (MIT).
 
