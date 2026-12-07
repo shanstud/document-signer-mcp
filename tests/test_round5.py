@@ -2,7 +2,7 @@
 """Round-5 tests: the anchor long-name fit (shrink-or-fail, never
 overprint), date_anchor + tz, the preview image, find_signature_spots,
 initials, the signing-summary page, honest download copy, the homepage
-layout changes, and the 1.2.0 version bump.
+layout changes, and the 1.2.0 version bump (version assertions updated to 1.2.1 in round 5b).
 
 Direct function calls against document_signer_mcp (round-2 style), pixel
 checks rendered with PyMuPDF, plus one stdio pass to prove the preview
@@ -437,14 +437,14 @@ else:
     print("SKIP - website working copy not found next to the mcp repo")
 
 # ================================================================ 8. versions
-print("== version 1.2.0 ==")
-check("server.json is 1.2.0",
-      json.load(open(os.path.join(ROOT, "server.json")))["version"] == "1.2.0")
+print("== version 1.2.1 ==")
+check("server.json is 1.2.1",
+      json.load(open(os.path.join(ROOT, "server.json")))["version"] == "1.2.1")
 for rel in ("pyproject.toml", "mcpb/pyproject.toml"):
-    check(f"{rel} is 1.2.0", 'version = "1.2.0"' in read(rel))
+    check(f"{rel} is 1.2.1", 'version = "1.2.1"' in read(rel))
     check(f"{rel} depends on pymupdf", "pymupdf==2.2" in read(rel))
 mani = json.load(open(os.path.join(ROOT, "mcpb", "manifest.json")))
-check("mcpb manifest is 1.2.0", mani["version"] == "1.2.0")
+check("mcpb manifest is 1.2.1", mani["version"] == "1.2.1")
 check("mcpb manifest lists find_signature_spots",
       "find_signature_spots" in [t["name"] for t in mani["tools"]])
 check("requirements pin pymupdf", "pymupdf==2.2" in read("requirements.txt"))
