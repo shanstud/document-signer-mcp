@@ -12,6 +12,10 @@ Same tools as document_signer_mcp.py, packaged for a public host (e.g. Render):
 - tool results include a public download URL (GET /d/{uuid}/{filename},
   served from <workdir>/d/<uuid>/) so chat users get their finished file
   back; those copies expire on the same 1-hour retention as uploads
+- a background task (started in the lifespan, every 5 minutes by default)
+  sweeps expired uploads, download copies and generated outputs, so the
+  1-hour retention holds even when no requests are coming in; an expired
+  or unknown download link returns a friendly 410 page
 - one extra hosted-only tool, list_files, shows what the tools can open
 
 The stdio / Claude Desktop entrypoint (server.py) is unaffected.
@@ -67,23 +71,38 @@ dsm.mcp.settings.transport_security = TransportSecuritySettings(
 dsm.mcp.settings.host = "0.0.0.0"
 dsm.mcp.settings.port = int(os.environ.get("PORT", "10000"))
 
+import asyncio
 import re
+import time
 
 import uvicorn
 from contextlib import asynccontextmanager
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 
 mcp_app = dsm.mcp.streamable_http_app()
 
+_EXPIRED_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Document Signer — link expired</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#1c2430}
+.card{border:1px solid #d5dbe3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+a{color:#1e40af}</style></head>
+<body><h1>This download link has expired</h1>
+<div class="card"><p>Hosted files are deleted one hour after they are created
+&mdash; ask your assistant to create the file again.</p>
+<p><a href="https://shanstud.github.io/document-signer/">Document Signer home</a></p></div>
+</body></html>"""
+
 
 async def serve_download(request: Request):
     """GET /d/{uuid}/{filename} — public-by-unguessable-uuid download of a
-    finished file the MCP tools produced. No listing, no other paths: a
-    wrong uuid or filename is a 404. Copies expire via portal.sweep_downloads
-    on the same 1-hour retention as uploads."""
+    finished file the MCP tools produced. No listing, no other paths.
+    A malformed uuid or a traversal attempt is a plain 404; a well-formed
+    link whose file is gone (expired or never existed) gets a friendly
+    410 page explaining the 1-hour retention."""
     portal.sweep_downloads()
     uid = request.path_params["uuid"]
     name = os.path.basename(request.path_params["filename"])
@@ -91,15 +110,79 @@ async def serve_download(request: Request):
         return PlainTextResponse("not found", status_code=404)
     folder = os.path.realpath(os.path.join(portal.DL_DIR, uid)) if portal.DL_DIR else ""
     path = os.path.realpath(os.path.join(folder, name)) if folder else ""
-    if not folder or os.path.dirname(path) != folder or not os.path.isfile(path):
+    if not folder or os.path.dirname(path) != folder:
         return PlainTextResponse("not found", status_code=404)
+    if not os.path.isfile(path):
+        return HTMLResponse(_EXPIRED_PAGE, status_code=410)
     return FileResponse(path, filename=name)
+
+
+# --------------------------------------------------------------------------
+# Retention sweep. Uploads and download copies already expire via
+# portal.sweep_uploads()/sweep_downloads(), but those only ran when a
+# request happened to trigger them. This background task runs the full
+# sweep every DS_SWEEP_INTERVAL_SECONDS (default 300 = 5 minutes),
+# independent of traffic, and also removes generated outputs: files the
+# tools wrote into the workdir root that were NOT there at startup (the
+# bundled demo files are in the startup snapshot and are never swept).
+# --------------------------------------------------------------------------
+WORKDIR = os.environ.get("MCP_WORKDIR", "")
+SWEEP_INTERVAL = float(os.environ.get("DS_SWEEP_INTERVAL_SECONDS", "300"))
+_startup_files: set = set()
+
+
+def _snapshot_workdir() -> None:
+    _startup_files.clear()
+    if WORKDIR and os.path.isdir(WORKDIR):
+        for name in os.listdir(WORKDIR):
+            path = os.path.join(WORKDIR, name)
+            if os.path.isfile(path):
+                _startup_files.add(os.path.realpath(path))
+
+
+def sweep_outputs() -> None:
+    """Delete generated outputs in the workdir root older than the
+    retention window. Files present at startup (bundled demo files) and
+    anything inside subdirectories (uploads/, d/) are not touched here —
+    those have their own sweeps."""
+    if not WORKDIR or not os.path.isdir(WORKDIR):
+        return
+    cutoff = time.time() - portal.RETENTION_SECONDS
+    for name in os.listdir(WORKDIR):
+        path = os.path.join(WORKDIR, name)
+        try:
+            if (os.path.isfile(path)
+                    and os.path.realpath(path) not in _startup_files
+                    and os.path.getmtime(path) < cutoff):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def run_full_sweep() -> None:
+    portal.sweep_uploads()  # uploads + download copies
+    sweep_outputs()
+
+
+async def _sweep_loop() -> None:
+    while True:
+        await asyncio.sleep(SWEEP_INTERVAL)
+        try:
+            run_full_sweep()
+        except Exception:
+            pass  # a failed sweep must never take the server down
 
 
 @asynccontextmanager
 async def lifespan(app):
-    async with mcp_app.router.lifespan_context(app):
-        yield
+    _snapshot_workdir()
+    run_full_sweep()  # startup pass: retention holds from the first minute
+    sweep_task = asyncio.create_task(_sweep_loop())
+    try:
+        async with mcp_app.router.lifespan_context(app):
+            yield
+    finally:
+        sweep_task.cancel()
 
 
 class BearerGate:

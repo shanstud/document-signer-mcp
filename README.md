@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.shanstud/document-signer -->
 
-**Sign, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
+**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
 
 Free and open source (MIT).
 
@@ -18,20 +18,26 @@ Then just ask: *"Sign contract.pdf where it says 'Signature:', with my name, and
 
 There are two ways to run this server, and they are **not** the same on privacy. Pick knowingly:
 
-|  | **Local** (Claude Desktop .mcpb, stdio, Docker) | **Hosted connector** (cloud, e.g. Claude.ai custom connector) |
+|  | **Local** (Claude Desktop .mcpb, stdio, Docker) | **Hosted connector** (cloud, e.g. Claude.ai custom connector) — **experimental, single-owner demo** |
 | --- | --- | --- |
 | Where files are processed | On your own computer | On the server hosting the connector |
 | Do files leave your device? | **No — 100% private** | Yes — they are processed on that server |
 | Install | One-click .mcpb | Zero install — just connect |
 | Getting results back | Files written next to your originals | Tool results include a download link for the finished file |
 | File retention | Your files, your disk | Uploads and results auto-delete within 1 hour |
-| Best for | The original Document Signer promise: *your document never leaves your device* | Trying it instantly, or using it where you can't install anything |
+| Best for | The original Document Signer promise: *your document never leaves your device* | The owner's own testing of the hosted workflow |
+
+**About the hosted connector, plainly:** it is an **experimental, single-owner demo**, not a public multi-user service. The files and download links on it are for the owner's own testing, there is no per-user isolation yet, and its access key is private — it must not be shared. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
+
+One honest qualification for the local mode: PDF processing happens on your machine. What you type to your AI assistant is handled by your AI provider as usual.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `sign_pdf` | Places a signature (typed name or signature image) on a PDF page, with optional date stamp. Never overwrites the original. Supports **anchor placement**: give the label printed on the page (e.g. `anchor="Signature:"`) and the signature is placed right beside it, on the line — no coordinates to guess. If the anchor text isn't on the page, the tool errors instead of misplacing the signature. |
+| `sign_pdf` | Places a signature (typed name or signature image) on a PDF page, with optional date stamp. Never overwrites the original. Supports **anchor placement**: give the label printed on the page (e.g. `anchor="Signature:"`) and the signature is placed right beside it, on the line — no coordinates to guess. If the anchor text isn't on the page, the tool errors instead of misplacing the signature. If the anchor appears **more than once**, the tool refuses to guess and lists every match — pick one with `anchor_index` (1-based), nudge it with `offset_x` / `offset_y`, preview everything with `dry_run=true` (writes nothing), or sign several places in one call with `placements` (a JSON list of page/anchor/anchor_index/offsets). |
+| `list_form_fields` | Lists a PDF's fillable form fields (standard AcroForm): name, type (text / checkbox / radio / choice) and current value. Flat or scanned PDFs are honestly reported as having no fillable fields. |
+| `fill_form` | Fills form fields from a JSON object (`{"Full name": "Alex Example", "Agree": true}`) and writes the filled copy (default output: `<name>-filled.pdf`). An unknown field name is an error that lists the real fields — nothing is written. In hosted mode the result carries a download link, like the other tools. |
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
@@ -69,7 +75,20 @@ pip install -r requirements.txt
 claude mcp add document-signer -- python3 /path/to/document-signer-mcp/server.py
 ```
 
-**Cursor / VS Code** — use the same `command` / `args` pair in their MCP server settings.
+**Cursor** — add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "document-signer": {
+      "command": "python3",
+      "args": ["/path/to/document-signer-mcp/server.py"]
+    }
+  }
+}
+```
+
+**VS Code** — the same `command` / `args` pair in its MCP server settings (`mcp.json`, under a `"servers"` key).
 
 **Docker (no Python install)** — the published image runs over stdio; mount the folder holding your PDFs so the tools can reach them:
 
@@ -79,13 +98,27 @@ claude mcp add document-signer -- python3 /path/to/document-signer-mcp/server.py
     "document-signer": {
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/path/to/your/pdfs:/docs", "-e", "MCP_WORKDIR=/docs",
-               "ghcr.io/shanstud/document-signer-mcp:1.0.1"]
+               "ghcr.io/shanstud/document-signer-mcp:1.1.0"]
     }
   }
 }
 ```
 
 Paths inside the conversation are then the `/docs/...` paths, and `MCP_WORKDIR` confines the tools to that mounted folder.
+
+## Sample workflow — inspect → anchor-sign → retrieve
+
+The end-to-end flow, as you would ask for it in the chat:
+
+1. **Inspect** — *"Use Document Signer: check contract.pdf with pdf_info — how many pages, and is it encrypted?"*
+   The assistant reads the real document first: page count, encryption status, page sizes.
+
+2. **Anchor-sign** — *"Sign contract.pdf where it says 'Signature:' with my name, add today's date, and save it as contract-signed.pdf."*
+   The assistant confirms the document, the signer and the placement with you, then the connector finds the `Signature:` label and places the signature beside it on the line. (If the label appears twice, it lists both and asks which — or you say “the second one”. Not sure where it would land? Ask for a `dry_run` first: you get the exact coordinates and nothing is written.)
+
+3. **Retrieve** — locally, the signed copy is written next to your original (the original is never overwritten). On the hosted connector, the tool result includes a download link for the finished file.
+
+Form filling follows the same shape: *"List the form fields in intake.pdf"* → *"Fill Full name with Alex Example, Start date with 2027-01-15, and tick Agree — give me the filled file back."*
 
 ## Remote use (ChatGPT and other hosted connectors)
 
@@ -99,7 +132,7 @@ docker build -t document-signer-mcp . && docker run -e MCP_HTTP_TOKEN=<a-long-ra
 
 Deploy the Docker image to your host of choice (Fly.io, Render, Railway, a VPS…), then in ChatGPT: **Settings → Connectors → Create** and paste your endpoint, e.g. `https://your-host.example/mcp`. The same URL works for any client that supports remote MCP servers.
 
-Set `MCP_PUBLIC_BASE_URL` to the server's public base URL and sign/merge/split results will also carry a download URL (`{base}/d/<uuid>/<filename>`) for the finished file, so chat users can get their PDF back instead of it stranding on the server. (`hosted_server.py` — the packaged public-host entrypoint with the file portal — wires this up itself, and expires the download copies after 1 hour, alongside uploads.)
+Set `MCP_PUBLIC_BASE_URL` to the server's public base URL and sign/merge/split/fill results will also carry a download URL (`{base}/d/<uuid>/<filename>`) for the finished file, so chat users can get their PDF back instead of it stranding on the server. (`hosted_server.py` — the packaged public-host entrypoint with the file portal — wires this up itself; a background sweep every 5 minutes deletes uploads, download copies and generated outputs once they are an hour old, and an expired download link returns a friendly 410 page.)
 
 > ⚠️ **Security — read before exposing the HTTP mode:** the tools read and write files **by path on the machine running the server**. HTTP mode is **fail-closed**: without `MCP_HTTP_TOKEN` it binds to localhost only and refuses any wider bind; with `MCP_HTTP_TOKEN` set to a long random secret, every request must send `Authorization: Bearer <token>`. Set `MCP_WORKDIR` to confine all file operations to one directory. Even with a token, prefer running it locally (stdio) or on a machine you control, behind your own network controls.
 >
@@ -109,7 +142,9 @@ Set `MCP_PUBLIC_BASE_URL` to the server's public base URL and sign/merge/split r
 
 ```bash
 pip install -r requirements.txt
-python3 tests/test_mcp.py   # drives the server over stdio like a real MCP client
+python3 tests/test_mcp.py            # drives the server over stdio like a real MCP client
+python3 tests/test_round2.py         # anchor ambiguity/index/offsets/dry_run/placements + form tools
+python3 tests/test_hosted_round2.py  # hosted mode: background retention sweep, 410 expiry page, tools over HTTP
 ```
 
 ## Licence
