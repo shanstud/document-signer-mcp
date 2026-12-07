@@ -1,6 +1,6 @@
 [project]
 name = "document-signer-mcpb"
-version = "1.2.1"
+version = "1.2.2"
 description = "Document Signer MCP server — Claude Desktop bundle (uv runtime)"
 requires-python = ">=3.11"
 dependencies = [

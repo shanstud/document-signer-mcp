@@ -382,7 +382,7 @@ wheels = [
 
 [[package]]
 name = "document-signer-mcpb"
-version = "1.2.1"
+version = "1.2.2"
 source = { virtual = "." }
 dependencies = [
     { name = "mcp" },

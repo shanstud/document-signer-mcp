@@ -15,6 +15,7 @@
   "description": "Sign, fill, merge and split PDFs locally with your AI assistant \u2014 no account, no envelopes, no upload.",
   "display_name": "Document Signer",
   "homepage": "https://shanstud.github.io/document-signer/",
+  "icon": "icon.png",
   "keywords": [
     "pdf",
     "signature",
@@ -27,6 +28,9 @@
   "long_description": "Document Signer is a free, open-source MCP server that lets your AI assistant sign, fill, merge and split PDFs directly on your own computer. Nothing is uploaded to Document Signer or any third party: every tool runs locally against your files. Signatures can be placed by anchor text \u2014 \"sign where it says 'Signature:'\" \u2014 and form fields can be listed and filled. It places a visual signature (like signing a printed page) \u2014 it is not a certified digital signature service and provides no audit trail. Also available as a browser tool and an AI skill: https://shanstud.github.io/document-signer/",
   "manifest_version": "0.4",
   "name": "document-signer",
+  "privacy_policies": [
+    "https://shanstud.github.io/document-signer/privacy/"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/shanstud/document-signer-mcp"
@@ -66,5 +70,5 @@
       "description": "Scan a PDF for candidate signing spots (Signature, Sign here, Initials, Date:, Name:) with page numbers and bounding boxes"
     }
   ],
-  "version": "1.2.1"
+  "version": "1.2.2"
 }
