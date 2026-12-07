@@ -166,6 +166,6 @@ Found a bug, or is something missing? [Open an issue](https://github.com/shanstu
 
 ## Licence
 
-MIT © 2026 Zee Lalani. Docusign is a trademark of Docusign, Inc.; this project is independent and not affiliated with or endorsed by Docusign, Inc.
+MIT © 2026 Document Signer. Docusign is a trademark of Docusign, Inc.; this project is independent and not affiliated with or endorsed by Docusign, Inc.
 
 Typed signatures are rendered in **Great Vibes** (© 2015 The Great Vibes Pro Project Authors), licensed under the SIL Open Font License, Version 1.1 — the font file and its licence text live in `assets/` (`GreatVibes-Regular.ttf`, `OFL.txt`).
