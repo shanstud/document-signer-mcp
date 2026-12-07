@@ -1,0 +1,59 @@
+# Document Signer — hosted MCP server on Fly.io (migration target from Render)
+#
+# Deploy from the REPO ROOT (the build context must be the repo root so the
+# Dockerfile can COPY the server modules):
+#   flyctl deploy . --config fly/fly.toml --dockerfile fly/Dockerfile
+# Full runbook: fly/DEPLOY.md
+#
+# Secrets are NOT in this file. MCP_HTTP_TOKEN, PORTAL_PASSWORD and
+# PORTAL_SECRET are set with `flyctl secrets set` (see DEPLOY.md step 3).
+
+app = "document-signer-mcp"
+primary_region = "iad"
+
+[env]
+  # Same names/values contract as the Render service (hosting-notes.md),
+  # with the public base URL and allowed hosts moved to Fly + the custom
+  # domain. MCP_PUBLIC_BASE_URL is baked into download links and the
+  # /get-key instructions, so it names the final custom domain from the
+  # start; MCP_ALLOWED_HOSTS lists BOTH hosts so the service answers on
+  # document-signer-mcp.fly.dev (pre-DNS verification) and on
+  # mcp.documentsigner.online (production).
+  PORT = "10000"
+  MCP_WORKDIR = "/app/demo-files"
+  MCP_PUBLIC_BASE_URL = "https://mcp.documentsigner.online"
+  MCP_ALLOWED_HOSTS = "mcp.documentsigner.online,document-signer-mcp.fly.dev"
+  DS_DEFAULT_TZ = "America/New_York"
+  PORTAL_COOKIE_SECURE = "1"
+
+[http_service]
+  internal_port = 10000
+  force_https = true
+  # This service must NEVER sleep (the Render free-tier cold start is the
+  # whole reason for this migration): auto-stop off, one machine always up.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    type = "http"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/"
+
+# All mutable state lives under MCP_WORKDIR (/app/demo-files): users.json
+# (key hashes), stats.json, downloads.json, uploads/, outputs/, d/ and
+# users/<id>/ workspaces. The volume makes that state survive restarts and
+# redeploys (on Render it is wiped on every spin-down). Keep exactly ONE
+# machine: a Fly volume attaches to a single machine.
+[[mounts]]
+  source = "ds_data"
+  destination = "/app/demo-files"
+
+# Matches the proven Render footprint (shared CPU, 512 MB).
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"
