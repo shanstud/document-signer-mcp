@@ -276,8 +276,14 @@ async def get_key_page(request: Request):
     <label>Your name<br><input type="text" name="name" required maxlength="120"></label>
     <label>Email<br><input type="email" name="email" required></label>
     <button type="submit">Get my free key</button></form>
+    <p class="note">Your name and email are used only to issue and administer your
+    key — never sold, never used for marketing. Details:
+    <a href="https://shanstud.github.io/document-signer/privacy/">Privacy &amp; terms</a>.</p>
     <p class="note">Your key is private to you: your files live in your own workspace,
     are processed on the server, and are automatically deleted one hour after creation.
+    One honest exception: a download link for a finished file can be opened by anyone
+    who has the link until it expires (one hour after creation) — share links the way
+    you would share the file itself.
     Limits: 20 MB per file, 50 MB per workspace, 200 pages per operation.
     Asking for a new key with the same email replaces (revokes) the old one.</p></div>"""
     return HTMLResponse(_KEY_PAGE.format(body=body))
@@ -316,7 +322,9 @@ async def get_key_issue(request: Request):
     where it says ‘Signature:’, with my name.”</em></li>
     </ol>
     <p class="note">Your files are private to your key, processed on the server, and
-    automatically deleted one hour after creation. Keep the key secret — anyone
+    automatically deleted one hour after creation. Download links for finished files
+    can be opened by anyone who has the link until they expire (one hour) — share
+    them the way you would share the file itself. Keep the key secret — anyone
     with it can use your workspace. Prefer zero upload? The
     <a href="https://shanstud.github.io/document-signer/">browser version</a> and the
     local Claude Desktop bundle never upload anything.</p></div>"""
@@ -352,7 +360,8 @@ a.btn:hover{opacity:.92}
 <a class="btn" href="https://shanstud.github.io/document-signer">Main site</a>
 </div>
 <p class="note">Your files are private to your key, processed on the server,
-and automatically deleted one hour after creation.</p>
+and automatically deleted one hour after creation. Download links for finished
+files can be opened by anyone who has the link until they expire (one hour).</p>
 </body></html>"""
 
 
