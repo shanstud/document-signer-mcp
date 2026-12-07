@@ -38,7 +38,7 @@ import time
 import uuid
 
 from mcp.server.fastmcp import FastMCP, Image
-from mcp.types import Icon
+from mcp.types import Icon, ToolAnnotations
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, NameObject
 
@@ -53,6 +53,26 @@ mcp = FastMCP(
         )
     ],
 )
+
+
+def _annotations(title: str, *, read_only: bool) -> ToolAnnotations:
+    """Directory-grade tool annotations, kept truthful to what the code
+    does. The read-only tools only ever read the PDFs they are pointed
+    at — nothing is written anywhere — so they are read-only,
+    non-destructive and idempotent. The write tools (sign / fill /
+    merge / split) create NEW files, never modify their inputs and
+    refuse to overwrite an existing output, so they are not read-only
+    but also not destructive; they are not idempotent either (a signed
+    result carries the current date, and a repeat call against an
+    existing output errors instead of reproducing it). No tool talks
+    to any external service, so openWorldHint is false throughout."""
+    if read_only:
+        return ToolAnnotations(title=title, readOnlyHint=True,
+                               destructiveHint=False, idempotentHint=True,
+                               openWorldHint=False)
+    return ToolAnnotations(title=title, readOnlyHint=False,
+                           destructiveHint=False, idempotentHint=False,
+                           openWorldHint=False)
 
 
 _WORKDIR = os.environ.get("MCP_WORKDIR", "")
@@ -96,6 +116,29 @@ def current_user_id() -> str:
 
 def current_confine_root() -> str:
     return _CTX_CONFINE.get() or _WORKDIR
+
+
+def _note_activation(kind: str) -> None:
+    """Growth instrumentation: record a hosted user's FIRST tool call
+    ("call"), first successful sign ("sign") or first successful form
+    fill ("fill") — first-event timestamps only, via users.py (see
+    stats.py for the readout). Best-effort by design: a bookkeeping
+    failure must never break a tool call, and this is a no-op in local
+    mode and for the owner, who has no user record. Nothing about the
+    document (contents, filename, values) is ever passed or stored."""
+    user_id = _CTX_USER_ID.get()
+    if not user_id or user_id == "owner":
+        return
+    try:
+        import users as _users_mod
+        if kind == "call":
+            _users_mod.note_tool_call(user_id)
+        elif kind == "sign":
+            _users_mod.note_sign_success(user_id)
+        elif kind == "fill":
+            _users_mod.note_fill_success(user_id)
+    except Exception:
+        pass
 
 
 def _in_hosted_mode() -> bool:
@@ -146,6 +189,10 @@ _rate_hits: dict = {}
 
 
 def _gate_rate() -> None:
+    # Every tool calls _gate_rate() first, so this is the single place
+    # that sees every tool call: note the caller's first one (activation
+    # instrumentation — a no-op outside hosted user context).
+    _note_activation("call")
     if not _in_hosted_mode():
         return
     user = _CTX_USER_ID.get()
@@ -467,7 +514,7 @@ def _with_download(result: str, output_paths) -> str:
     return result + f"\nDownload the finished files here:\n{listing}"
 
 
-@mcp.tool()
+@mcp.tool(title="PDF info", annotations=_annotations("PDF info", read_only=True))
 def pdf_info(input_path: str) -> str:
     """Report a PDF's page count, encryption status and page sizes.
 
@@ -495,7 +542,7 @@ def pdf_info(input_path: str) -> str:
 _SPOT_LABELS = ("Signature", "Sign here", "Sign:", "Initials", "Date:", "Name:")
 
 
-@mcp.tool()
+@mcp.tool(title="Find signature spots", annotations=_annotations("Find signature spots", read_only=True))
 def find_signature_spots(input_path: str) -> str:
     """Scan a PDF for candidate signing spots and list them, grouped by page.
 
@@ -801,7 +848,7 @@ def _summary_page(page_w: float, page_h: float, signer_label: str,
     return PdfReader(buf).pages[0]
 
 
-@mcp.tool()
+@mcp.tool(title="Sign PDF", annotations=_annotations("Sign PDF", read_only=False))
 def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_image: str = "",
              page: str = "last", position: str = "bottom-right", width: float = 180,
              add_date: bool = False, x: float = -1, y: float = -1, anchor: str = "",
@@ -1405,6 +1452,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         msg += " " + initials_note
     msg += summary_note
     result_text = _with_download(msg, output_path)
+    # The signed file is written and the result built: this signing
+    # SUCCEEDED (every failure path above raises). Note the first one.
+    _note_activation("sign")
     # Preview image of the first signed page, alongside the text — skipped
     # silently when no renderer is available (see _preview_png).
     png = _preview_png(output_path, jobs[0]["page_idx"])
@@ -1413,7 +1463,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     return result_text
 
 
-@mcp.tool()
+@mcp.tool(title="Merge PDFs", annotations=_annotations("Merge PDFs", read_only=False))
 def merge_pdfs(input_paths: list[str], output_path: str) -> str:
     """Combine several PDFs into one file, in the order given. On the hosted
     connector, output_path may be a bare filename — it lands in your
@@ -1442,7 +1492,7 @@ def merge_pdfs(input_paths: list[str], output_path: str) -> str:
         f"Merged {len(input_paths)} PDFs ({total} pages) -> {output_path}", output_path)
 
 
-@mcp.tool()
+@mcp.tool(title="Split PDF", annotations=_annotations("Split PDF", read_only=False))
 def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = False) -> str:
     """Extract pages from a PDF.
 
@@ -1618,7 +1668,7 @@ def _filled_field_names(reader: PdfReader) -> list:
     return filled
 
 
-@mcp.tool()
+@mcp.tool(title="List form fields", annotations=_annotations("List form fields", read_only=True))
 def list_form_fields(pdf_path: str) -> str:
     """List the fillable form fields (standard AcroForm) in a PDF: each
     field's name, type (text / checkbox / radio button / choice), whether
@@ -1649,7 +1699,7 @@ def list_form_fields(pdf_path: str) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(title="Fill form", annotations=_annotations("Fill form", read_only=False))
 def fill_form(pdf_path: str, fields_json: str, output_path: str = "",
               flatten: bool = False) -> str:
     """Fill a PDF's form fields (standard AcroForm) and write the filled copy.
@@ -1729,6 +1779,9 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "",
     summary = ", ".join(f"{k} = {values[k]!r}" for k in values)
     flat_note = (" The values were flattened into the page — the fields are "
                  "no longer editable.") if flatten else ""
+    # The filled file is written: this fill SUCCEEDED (every failure path
+    # above raises). Note the first one.
+    _note_activation("fill")
     return _with_download(
         f"Filled {len(converted)} field(s) in {os.path.basename(pdf_path)} "
         f"-> {output_path} ({summary}){flat_note}", output_path)
