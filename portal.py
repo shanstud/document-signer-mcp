@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Private file portal for the hosted Document Signer (single owner).
+"""File portal for the hosted Document Signer (multi-user, round 4).
 
 Routes (mounted by hosted_server.py next to the MCP app):
   GET  /health                 open readiness check
   GET  /files                  login form, or the file manager when signed in
-  POST /files/login            password -> signed session cookie
+  POST /files/login            owner password, OR a user's email + personal key
   POST /files/logout
   POST /files/upload           PDF / PNG / JPG up to 20 MB
-  GET  /files/download/{name}  download one uploaded file
-  POST /files/delete/{name}    delete one uploaded file
-  POST /files/delete-all       delete every uploaded file
+  GET  /files/download/{name}  download one of YOUR uploaded files
+  POST /files/delete/{name}    delete one of YOUR uploaded files
+  POST /files/delete-all       delete every one of YOUR uploaded files
 
-Uploads live in $MCP_WORKDIR/uploads so the MCP tools can reach them.
-Files auto-delete RETENTION_SECONDS after upload. The portal password is
-separate from the MCP bearer token (env PORTAL_PASSWORD); sessions are
-HMAC-signed cookies keyed by env PORTAL_SECRET.
+The owner signs in with the portal password (env PORTAL_PASSWORD) and sees
+$MCP_WORKDIR/uploads, as before. Everyone else signs in with the email and
+personal key they got from /get-key (see users.py) and sees only their own
+workspace folder, $MCP_WORKDIR/users/<user_id>/uploads — the same folder
+their MCP tools are confined to. Sessions are HMAC-signed cookies keyed by
+env PORTAL_SECRET and carry the identity ("owner" or the user id).
+
+Uploads auto-delete RETENTION_SECONDS after upload; downloads expire at
+exactly the same age at access time, independent of the sweeps.
 """
 import base64, hashlib, hmac, html, os, time
 
@@ -22,10 +27,14 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
+import users as users_mod
+
 WORKDIR = os.environ.get("MCP_WORKDIR", "")
 UPLOAD_DIR = os.path.join(WORKDIR, "uploads") if WORKDIR else ""
 # Public download copies written by the MCP tools (see _public_download_url
-# in document_signer_mcp.py): <workdir>/d/<uuid>/<filename>, served at /d/...
+# in document_signer_mcp.py): owner copies at <workdir>/d/<uuid>/<filename>,
+# user copies at <workdir>/users/<user_id>/d/<uuid>/<filename>; both served
+# at /d/... and recorded in <workdir>/downloads.json.
 DL_DIR = os.path.join(WORKDIR, "d") if WORKDIR else ""
 PORTAL_PASSWORD = os.environ.get("PORTAL_PASSWORD", "")
 PORTAL_SECRET = os.environ.get("PORTAL_SECRET", "")
@@ -42,22 +51,37 @@ def _sign(value: str) -> str:
     return hmac.new(PORTAL_SECRET.encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
-def _make_session() -> str:
-    payload = str(int(time.time()) + 12 * 3600)  # 12h sessions
+def _make_session(kind: str, identity: str) -> str:
+    payload = f"{kind}:{identity}:{int(time.time()) + 12 * 3600}"  # 12h sessions
     return base64.urlsafe_b64encode(payload.encode()).decode() + "." + _sign(payload)
 
 
-def _session_valid(cookie: str | None) -> bool:
+def _session_info(cookie: str | None) -> tuple[str, str] | None:
+    """(kind, identity) for a valid session cookie, else None.
+    kind is "owner" (identity "owner") or "user" (identity = user id)."""
     if not cookie or "." not in cookie:
-        return False
+        return None
     try:
         b64, sig = cookie.rsplit(".", 1)
         payload = base64.urlsafe_b64decode(b64.encode()).decode()
     except Exception:
-        return False
+        return None
     if not hmac.compare_digest(sig, _sign(payload)):
-        return False
-    return int(payload) > int(time.time())
+        return None
+    parts = payload.split(":")
+    if len(parts) != 3:
+        return None
+    kind, identity, expiry = parts
+    try:
+        if int(expiry) <= int(time.time()):
+            return None
+    except ValueError:
+        return None
+    if kind == "owner" and identity == "owner":
+        return ("owner", "owner")
+    if kind == "user" and identity.startswith("u_"):
+        return ("user", identity)
+    return None
 
 
 def _csrf_token(cookie: str) -> str:
@@ -65,7 +89,7 @@ def _csrf_token(cookie: str) -> str:
 
 
 def _authed(request: Request) -> bool:
-    return _session_valid(request.cookies.get(COOKIE_NAME, ""))
+    return _session_info(request.cookies.get(COOKIE_NAME, "")) is not None
 
 
 def _check_csrf(request: Request, form) -> bool:
@@ -73,15 +97,43 @@ def _check_csrf(request: Request, form) -> bool:
     return hmac.compare_digest(form.get("csrf", ""), _csrf_token(cookie))
 
 
-def sweep_downloads() -> None:
-    """Delete public download copies (<workdir>/d/<uuid>/...) once every file
-    in the uuid folder is older than the retention window — the same 1-hour
-    expiry uploads get. Empty uuid folders are removed too."""
-    if not DL_DIR or not os.path.isdir(DL_DIR):
+def _dir_for(request: Request) -> str:
+    """The uploads folder this session may see: the owner's shared portal
+    uploads, or the signed-in user's own workspace uploads."""
+    info = _session_info(request.cookies.get(COOKIE_NAME, ""))
+    if info and info[0] == "user":
+        return os.path.join(users_mod.ensure_user_dirs(info[1]), "uploads")
+    return UPLOAD_DIR
+
+
+def _prefix_for(request: Request) -> str:
+    """How file paths are shown for use in Claude: owner paths carry the
+    workdir display prefix; user paths are workspace-relative."""
+    info = _session_info(request.cookies.get(COOKIE_NAME, ""))
+    if info and info[0] == "user":
+        return "uploads/"
+    return f"{DISPLAY_PREFIX}/uploads/"
+
+
+def _sweep_dir(path: str, cutoff: float) -> None:
+    if not path or not os.path.isdir(path):
         return
-    cutoff = time.time() - RETENTION_SECONDS
-    for uid in os.listdir(DL_DIR):
-        dpath = os.path.join(DL_DIR, uid)
+    for name in os.listdir(path):
+        fpath = os.path.join(path, name)
+        try:
+            if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff:
+                os.remove(fpath)
+        except OSError:
+            pass
+
+
+def _sweep_uuid_dir(base: str, cutoff: float) -> None:
+    """Delete download copies under <base>/<uuid>/ once every file in the
+    uuid folder is older than the retention window."""
+    if not base or not os.path.isdir(base):
+        return
+    for uid in os.listdir(base):
+        dpath = os.path.join(base, uid)
         if not os.path.isdir(dpath):
             continue
         try:
@@ -95,33 +147,54 @@ def sweep_downloads() -> None:
             pass
 
 
+def sweep_downloads() -> None:
+    """Delete expired public download copies — the owner's <workdir>/d tree
+    (per-user d/ trees are swept by sweep_user_workspaces)."""
+    _sweep_uuid_dir(DL_DIR, time.time() - RETENTION_SECONDS)
+
+
 def sweep_uploads() -> None:
-    """Delete uploads older than the retention window."""
+    """Delete owner uploads older than the retention window."""
     sweep_downloads()
-    if not UPLOAD_DIR or not os.path.isdir(UPLOAD_DIR):
+    _sweep_dir(UPLOAD_DIR, time.time() - RETENTION_SECONDS)
+
+
+def sweep_user_workspaces() -> None:
+    """Delete expired files from every user's workspace (uploads, outputs
+    and download copies) and from the owner's outputs/ folder — everything
+    on the hosted service lives for one hour."""
+    if not WORKDIR:
         return
     cutoff = time.time() - RETENTION_SECONDS
-    for name in os.listdir(UPLOAD_DIR):
-        path = os.path.join(UPLOAD_DIR, name)
-        try:
-            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                os.remove(path)
-        except OSError:
-            pass
+    _sweep_dir(os.path.join(WORKDIR, "outputs"), cutoff)
+    base = os.path.join(WORKDIR, "users")
+    if not os.path.isdir(base):
+        return
+    for user_id in os.listdir(base):
+        root = os.path.join(base, user_id)
+        if not os.path.isdir(root):
+            continue
+        _sweep_dir(os.path.join(root, "uploads"), cutoff)
+        _sweep_dir(os.path.join(root, "outputs"), cutoff)
+        _sweep_uuid_dir(os.path.join(root, "d"), cutoff)
 
 
-def list_uploads() -> list[dict]:
+def list_uploads(dirpath: str | None = None, tool_prefix: str | None = None) -> list[dict]:
+    """Files in an uploads folder, oldest-listing format shared by the
+    portal page and the owner's list_files. Defaults to the owner's."""
     sweep_uploads()
+    dirpath = UPLOAD_DIR if dirpath is None else dirpath
+    tool_prefix = f"{DISPLAY_PREFIX}/uploads/" if tool_prefix is None else tool_prefix
     out = []
-    if UPLOAD_DIR and os.path.isdir(UPLOAD_DIR):
-        for name in sorted(os.listdir(UPLOAD_DIR)):
-            path = os.path.join(UPLOAD_DIR, name)
+    if dirpath and os.path.isdir(dirpath):
+        for name in sorted(os.listdir(dirpath)):
+            path = os.path.join(dirpath, name)
             if os.path.isfile(path):
                 out.append({
                     "name": name,
                     "size": os.path.getsize(path),
                     "age_min": max(0, int((time.time() - os.path.getmtime(path)) / 60)),
-                    "tool_path": f"{DISPLAY_PREFIX}/uploads/{name}",
+                    "tool_path": f"{tool_prefix}{name}",
                 })
     return out
 
@@ -136,13 +209,13 @@ def _safe_name(raw: str) -> str | None:
     return name
 
 
-def _unique_path(name: str) -> str:
+def _unique_path(dirpath: str, name: str) -> str:
     base, ext = os.path.splitext(name)
     candidate, n = name, 2
-    while os.path.exists(os.path.join(UPLOAD_DIR, candidate)):
+    while os.path.exists(os.path.join(dirpath, candidate)):
         candidate = f"{base}-{n}{ext}"
         n += 1
-    return os.path.join(UPLOAD_DIR, candidate)
+    return os.path.join(dirpath, candidate)
 
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -159,10 +232,13 @@ code{{background:#f0f2f5;padding:.1rem .3rem;border-radius:4px}} button{{cursor:
 def _login_page(error: str = "") -> HTMLResponse:
     err = f'<p class="err">{html.escape(error)}</p>' if error else ""
     body = f"""{err}<div class="card"><form method="post" action="/files/login">
-    <label>Portal password<br><input type="password" name="password" required autofocus
+    <label>Your email (leave blank if you are the owner)<br><input type="email" name="email"
+    style="width:100%;padding:.5rem;margin:.4rem 0"></label>
+    <label>Personal key — or the portal password for the owner<br><input type="password" name="password" required
     style="width:100%;padding:.5rem;margin:.4rem 0"></label>
     <button type="submit" style="padding:.5rem 1rem">Sign in</button></form>
-    <p class="note">Private page for the owner of this Document Signer service.</p></div>"""
+    <p class="note">Everyone signs in with the email + free personal key they got from
+    <a href="/get-key">the key page</a>. The owner signs in with the portal password and no email.</p></div>"""
     return HTMLResponse(_PAGE.format(body=body))
 
 
@@ -171,7 +247,7 @@ async def files_page(request: Request) -> HTMLResponse:
         return _login_page()
     csrf = _csrf_token(request.cookies.get(COOKIE_NAME, ""))
     rows = ""
-    for f in list_uploads():
+    for f in list_uploads(_dir_for(request), _prefix_for(request)):
         rows += (f"<tr><td>{html.escape(f['name'])}<br><code>{html.escape(f['tool_path'])}</code></td>"
                  f"<td>{f['size'] // 1024} KB<br>{f['age_min']} min ago</td>"
                  f"<td><a href=\"/files/download/{html.escape(f['name'])}\">Download</a> "
@@ -195,12 +271,22 @@ async def files_page(request: Request) -> HTMLResponse:
 
 async def login(request: Request):
     form = await request.form()
-    if PORTAL_PASSWORD and hmac.compare_digest(form.get("password", ""), PORTAL_PASSWORD):
+    email = (form.get("email", "") or "").strip()
+    password = form.get("password", "") or ""
+    kind = identity = None
+    if email:
+        user = users_mod.verify_email_key(email, password)
+        if user:
+            kind, identity = "user", user["id"]
+    elif PORTAL_PASSWORD and hmac.compare_digest(password, PORTAL_PASSWORD):
+        kind, identity = "owner", "owner"
+    if kind:
         resp = RedirectResponse("/files", status_code=303)
-        resp.set_cookie(COOKIE_NAME, _make_session(), max_age=12 * 3600,
+        resp.set_cookie(COOKIE_NAME, _make_session(kind, identity), max_age=12 * 3600,
                         httponly=True, samesite="lax", secure=COOKIE_SECURE)
         return resp
-    return _login_page("Wrong password — try again.")
+    return _login_page("Those sign-in details don't match — check the email and key "
+                       "(or the portal password), and try again.")
 
 
 async def logout(request: Request):
@@ -222,31 +308,49 @@ async def upload(request: Request):
     if not name:
         return PlainTextResponse(
             "Only .pdf, .png, .jpg or .jpeg files are accepted.", status_code=400)
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dirpath = _dir_for(request)
+    os.makedirs(dirpath, exist_ok=True)
     data = await file.read()
     if len(data) > MAX_UPLOAD_BYTES:
         return PlainTextResponse("File is over the 20 MB limit.", status_code=400)
-    with open(_unique_path(name), "wb") as fh:
+    with open(_unique_path(dirpath, name), "wb") as fh:
         fh.write(data)
     return RedirectResponse("/files", status_code=303)
 
 
-def _upload_abspath(name: str) -> str | None:
+def _upload_abspath(dirpath: str, name: str) -> str | None:
     safe = _safe_name(name)
-    if not safe:
+    if not safe or not dirpath:
         return None
-    path = os.path.realpath(os.path.join(UPLOAD_DIR, safe))
-    if os.path.dirname(path) != os.path.realpath(UPLOAD_DIR):
+    path = os.path.realpath(os.path.join(dirpath, safe))
+    if os.path.dirname(path) != os.path.realpath(dirpath):
         return None
     return path if os.path.isfile(path) else None
+
+
+_EXPIRED_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Document Signer — file expired</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#1c2430}
+.card{border:1px solid #d5dbe3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+a{color:#1e40af}</style></head>
+<body><h1>This file has expired</h1>
+<div class="card"><p>Uploaded files are deleted one hour after upload &mdash;
+this one is past that hour, so it can no longer be downloaded.</p>
+<p><a href="/files">Back to your files</a></p></div>
+</body></html>"""
 
 
 async def download(request: Request):
     if not _authed(request):
         return RedirectResponse("/files", status_code=303)
-    path = _upload_abspath(request.path_params["name"])
+    path = _upload_abspath(_dir_for(request), request.path_params["name"])
     if not path:
         return PlainTextResponse("not found", status_code=404)
+    if time.time() - os.path.getmtime(path) > RETENTION_SECONDS:
+        # Access expires at exactly 60 minutes from upload, independent of
+        # the sweep: the file may still be on disk, but it is already dead.
+        return HTMLResponse(_EXPIRED_PAGE, status_code=410)
     return FileResponse(path, filename=os.path.basename(path))
 
 
@@ -256,7 +360,7 @@ async def delete_one(request: Request):
     form = await request.form()
     if not _check_csrf(request, form):
         return PlainTextResponse("bad csrf", status_code=403)
-    path = _upload_abspath(request.path_params["name"])
+    path = _upload_abspath(_dir_for(request), request.path_params["name"])
     if path:
         os.remove(path)
     return RedirectResponse("/files", status_code=303)
@@ -268,10 +372,11 @@ async def delete_all(request: Request):
     form = await request.form()
     if not _check_csrf(request, form):
         return PlainTextResponse("bad csrf", status_code=403)
-    if UPLOAD_DIR and os.path.isdir(UPLOAD_DIR):
-        for name in os.listdir(UPLOAD_DIR):
+    dirpath = _dir_for(request)
+    if dirpath and os.path.isdir(dirpath):
+        for name in os.listdir(dirpath):
             try:
-                os.remove(os.path.join(UPLOAD_DIR, name))
+                os.remove(os.path.join(dirpath, name))
             except OSError:
                 pass
     return RedirectResponse("/files", status_code=303)
