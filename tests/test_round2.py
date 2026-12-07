@@ -28,6 +28,15 @@ def check(label, cond, extra=""):
         FAILURES.append(label)
 
 
+def text_of(res):
+    """sign_pdf returns plain text, or [text, preview Image] since round 5
+    (a PNG preview of the first signed page rides along when a renderer is
+    available). Extract the text part for assertions."""
+    if isinstance(res, list):
+        return res[0]
+    return res
+
+
 def expect_error(label, fn, *needles):
     try:
         fn()
@@ -131,8 +140,8 @@ check("offsets shift the origin by exactly (+40, +10)",
 
 # 3. anchor_index=2 signs the SECOND line only
 out2 = os.path.join(WORK, "signed-second.pdf")
-res = dsm.sign_pdf(two_sig, out2, name="Alex Example", anchor="Signature:",
-                   anchor_index=2)
+res = text_of(dsm.sign_pdf(two_sig, out2, name="Alex Example", anchor="Signature:",
+                   anchor_index=2))
 print("sign index=2:", res)
 check("index=2 output exists", os.path.isfile(out2))
 check("index=2 ink on second line", navy_ink_near(out2, 500))
@@ -155,10 +164,10 @@ check("zero-match wrote no file", not os.path.exists(out5))
 
 # 6. placements: both lines in ONE call
 out6 = os.path.join(WORK, "signed-both.pdf")
-res = dsm.sign_pdf(two_sig, out6, name="Alex Example", placements=json.dumps([
+res = text_of(dsm.sign_pdf(two_sig, out6, name="Alex Example", placements=json.dumps([
     {"page": 1, "anchor": "Signature:", "anchor_index": 1},
     {"page": 1, "anchor": "Signature:", "anchor_index": 2},
-]))
+])))
 print("placements:", res)
 check("placements output exists", os.path.isfile(out6))
 check("placements ink on first line", navy_ink_near(out6, 600))
@@ -174,7 +183,7 @@ expect_error("placements ambiguity errors per item",
 
 # 8. corner mode still works (round-1 behaviour)
 out8 = os.path.join(WORK, "corner.pdf")
-res = dsm.sign_pdf(two_sig, out8, name="Alex Example")
+res = text_of(dsm.sign_pdf(two_sig, out8, name="Alex Example"))
 check("corner mode still signs", os.path.isfile(out8) and "Signed page 1 of 1" in res)
 
 # ------------------------------------------------------------- form tools
