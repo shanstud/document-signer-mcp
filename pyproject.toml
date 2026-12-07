@@ -9,7 +9,7 @@ description = "MCP server (connector) to sign, fill, merge and split PDFs locall
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Zee Lalani" }]
+authors = [{ name = "Document Signer" }]
 keywords = ["mcp", "model-context-protocol", "pdf", "e-signature", "document-signing"]
 dependencies = [
     "mcp>=1.2,<2",
