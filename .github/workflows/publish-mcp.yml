@@ -26,7 +26,7 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/shanstud/document-signer-mcp:1.0.1
+          tags: ghcr.io/shanstud/document-signer-mcp:1.1.0
 
       - name: Install mcp-publisher
         run: |
