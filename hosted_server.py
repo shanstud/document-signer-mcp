@@ -18,6 +18,8 @@ Same tools as document_signer_mcp.py, packaged for a public host (Render):
   their own uploads. Uploads auto-delete after 1 hour
 - a key-issuance page at /get-key: name + email -> a personal key, shown
   once, with Claude setup instructions. One active key per email
+- a public landing page at / (no auth): logo, name, and links to /get-key,
+  /files and the main site
 - tool results include a public download URL (GET /d/{uuid}/{filename}) so
   chat users get their finished file back; copies live in the owner's
   <workdir>/d/ or the user's users/<id>/d/ and are recorded in
@@ -323,6 +325,41 @@ async def get_key_issue(request: Request):
     return resp
 
 
+# ---------------------------------------------------------------------------
+# / — public landing page for the hosted service root. No auth: it only
+# points visitors at the key page, the file portal and the main site.
+# ---------------------------------------------------------------------------
+_ROOT_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Document Signer</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#1c2430;text-align:center}
+.logo{width:96px;height:96px}
+h1{font-size:1.6rem;margin:.6rem 0 .3rem}
+.tagline{font-size:1.05rem;color:#3d4654;margin:.2rem 0 1.4rem}
+.btns{display:flex;flex-direction:column;gap:.7rem;align-items:center}
+a.btn{display:inline-block;min-width:240px;padding:.7rem 1.2rem;border-radius:8px;
+background:#0f1f38;color:#fff;text-decoration:none;font-weight:600}
+a.btn.primary{background:#1d9e57}
+a.btn:hover{opacity:.92}
+.note{font-size:.85rem;color:#68707c;margin-top:1.4rem}</style></head>
+<body>
+<img class="logo" src="https://shanstud.github.io/document-signer/icon-512.png" alt="Document Signer logo">
+<h1>Document Signer</h1>
+<p class="tagline">Sign and fill PDFs with your AI assistant &mdash; free.</p>
+<div class="btns">
+<a class="btn primary" href="/get-key">Get your free key</a>
+<a class="btn" href="/files">Your files</a>
+<a class="btn" href="https://shanstud.github.io/document-signer">Main site</a>
+</div>
+<p class="note">Your files are private to your key, processed on the server,
+and automatically deleted one hour after creation.</p>
+</body></html>"""
+
+
+async def root_page(request: Request):
+    return HTMLResponse(_ROOT_PAGE)
+
+
 # --------------------------------------------------------------------------
 # Retention sweep. Uploads and download copies already expire via
 # portal.sweep_uploads()/sweep_downloads(), but those only ran when a
@@ -428,6 +465,7 @@ class UserGate:
 
 app = Starlette(routes=[
     *portal.portal_routes(),
+    Route("/", root_page, methods=["GET"]),
     Route("/get-key", get_key_page, methods=["GET"]),
     Route("/get-key", get_key_issue, methods=["POST"]),
     Route("/d/{uuid}/{filename}", serve_download, methods=["GET"]),
