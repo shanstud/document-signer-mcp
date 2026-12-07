@@ -15,9 +15,18 @@ Store: $MCP_WORKDIR/users.json
                 "key_created": <epoch>}]}
 Workspaces: $MCP_WORKDIR/users/<user_id>/{uploads,outputs,d}/
 
+Activation fields (growth instrumentation, added by the note_* functions
+below): a user record may additionally carry first_tool_call_at,
+first_successful_sign_at and first_successful_fill_at (epoch timestamps
+of the FIRST such event — later events never move them) and active_weeks
+(a list of ISO week buckets, "2026-W49", one entry per week the user
+made a tool call in). Counts and first-event timestamps only: no document
+contents, filenames, form values, IPs or user agents are ever recorded.
+
 The owner's MCP_HTTP_TOKEN is NOT in this store; hosted_server.py checks it
 first and treats it as the "owner" identity (backwards compatible).
 """
+import datetime
 import hashlib
 import json
 import os
@@ -25,6 +34,8 @@ import re
 import secrets
 import threading
 import time
+
+import stats as stats_mod
 
 WORKDIR = os.environ.get("MCP_WORKDIR", "")
 STORE_PATH = os.path.join(WORKDIR, "users.json") if WORKDIR else ""
@@ -89,6 +100,7 @@ def issue_key(name: str, email: str) -> tuple[dict, str]:
     name = (name or "").strip()[:120]
     token = "dsk_" + secrets.token_urlsafe(32)
     now = time.time()
+    is_new = False
     with _lock:
         data = _load()
         user = next((u for u in data["users"] if u.get("email") == email), None)
@@ -102,11 +114,19 @@ def issue_key(name: str, email: str) -> tuple[dict, str]:
                 "key_created": now,
             }
             data["users"].append(user)
+            is_new = True
         else:
             user["name"] = name or user.get("name", "")
             user["key_hash"] = _hash(token)
             user["key_created"] = now
         _save(data)
+    if is_new:
+        # One count per new account in stats.json (re-issues don't
+        # double-count). Best-effort: stats must never break issuance.
+        try:
+            stats_mod.record_key_issued()
+        except Exception:
+            pass
     ensure_user_dirs(user["id"])
     return dict(user), token
 
@@ -130,3 +150,63 @@ def verify_email_key(email: str, key: str) -> dict | None:
     if secrets.compare_digest(user.get("key_hash", ""), _hash(key)):
         return dict(user)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Activation notes (growth instrumentation). Called by the MCP tools via
+# document_signer_mcp._note_activation. Each note records a FIRST event
+# only; the write happens only when something actually changes, so
+# steady-state tool calls cost no disk write.
+# ---------------------------------------------------------------------------
+def _week_key(ts: float) -> str:
+    """ISO week bucket ("2026-W49") for an epoch timestamp, in UTC. A week
+    bucket is the coarsest possible record of repeat activity — it powers
+    the "active in two or more separate weeks" readout without any
+    per-call log."""
+    iso = datetime.datetime.fromtimestamp(
+        ts, datetime.timezone.utc).isocalendar()
+    return f"{iso[0]:04d}-W{iso[1]:02d}"
+
+
+def _note_first(user_id: str, field: str, *, week: bool = False) -> None:
+    """Set `field` to now on the user record if it is not already set
+    (later events never move it); with week=True, also add the current
+    ISO week to active_weeks (capped at the most recent 104 buckets).
+    No-ops for unknown users, the owner identity and local mode."""
+    if not STORE_PATH or not user_id or user_id == "owner":
+        return
+    now = time.time()
+    with _lock:
+        data = _load()
+        user = next((u for u in data["users"] if u.get("id") == user_id), None)
+        if user is None:
+            return
+        changed = False
+        if field and not user.get(field):
+            user[field] = now
+            changed = True
+        if week:
+            wk = _week_key(now)
+            weeks = user.setdefault("active_weeks", [])
+            if wk not in weeks:
+                weeks.append(wk)
+                weeks.sort()
+                del weeks[:-104]
+                changed = True
+        if changed:
+            _save(data)
+
+
+def note_tool_call(user_id: str) -> None:
+    """First tool call by this user (+ the current activity week)."""
+    _note_first(user_id, "first_tool_call_at", week=True)
+
+
+def note_sign_success(user_id: str) -> None:
+    """First SUCCESSFUL sign_pdf by this user (failures never call this)."""
+    _note_first(user_id, "first_successful_sign_at")
+
+
+def note_fill_success(user_id: str) -> None:
+    """First SUCCESSFUL fill_form by this user (failures never call this)."""
+    _note_first(user_id, "first_successful_fill_at")

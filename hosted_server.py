@@ -31,6 +31,11 @@ Same tools as document_signer_mcp.py, packaged for a public host (Render):
   outputs, so the 1-hour retention holds even when no requests are coming
   in; an expired or unknown download link returns a friendly 410 page
 - one extra hosted-only tool, list_files, shows the CALLER's files only
+- an owner-only activation readout at /stats (portal owner session):
+  counts only — keys issued, and how many keys reached a first tool
+  call, a first successful sign and a first successful form fill, plus
+  repeat-week activity — from stats.json + the first-event timestamps
+  in users.json (see stats.py). No document data is ever recorded
 
 The stdio / Claude Desktop entrypoint (server.py) is unaffected.
 """
@@ -55,6 +60,7 @@ PUBLIC_BASE = os.environ["MCP_PUBLIC_BASE_URL"].rstrip("/")
 
 import document_signer_mcp as dsm
 import portal
+import stats as stats_mod
 import users as users_mod
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -65,7 +71,7 @@ def _mins_left(path: str) -> int:
     return max(0, 60 - age_min)
 
 
-@dsm.mcp.tool()
+@dsm.mcp.tool(title="List files", annotations=dsm._annotations("List files", read_only=True))
 def list_files() -> str:
     """List the files the PDF tools can open FOR YOU on this server, with
     the exact path to pass to pdf_info / sign_pdf / merge_pdfs / split_pdf,
@@ -74,6 +80,9 @@ def list_files() -> str:
     you uploaded through the file portal, outputs/ holds finished files
     the tools made for you. (The owner additionally sees the bundled demo
     files.)"""
+    # list_files doesn't pass through document_signer_mcp._gate_rate, so
+    # note the caller's first tool call here (activation instrumentation).
+    dsm._note_activation("call")
     user_id = dsm.current_user_id()
     if user_id and user_id != "owner":
         root = dsm.current_confine_root()
@@ -369,6 +378,58 @@ async def root_page(request: Request):
     return HTMLResponse(_ROOT_PAGE)
 
 
+# ---------------------------------------------------------------------------
+# /stats — owner-only activation readout (growth instrumentation). Behind
+# the portal's OWNER session (password login); a regular user's session —
+# or none — gets a 403. Counts only, derived per request from stats.json
+# (keys issued) and the first-event timestamps in users.json (stats.py).
+# ---------------------------------------------------------------------------
+_STATS_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Document Signer — activation stats</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#1c2430}}
+h1{{font-size:1.3rem}} .card{{border:1px solid #d5dbe3;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}}
+table{{width:100%;border-collapse:collapse}} td{{padding:.45rem .4rem;border-bottom:1px solid #e5e9ee}}
+td.n{{text-align:right;font-size:1.05rem}} .note{{font-size:.85rem;color:#68707c}} a{{color:#1e40af}}</style></head>
+<body><h1>Document Signer — activation stats</h1>{body}</body></html>"""
+
+
+async def stats_page(request: Request):
+    info = portal._session_info(request.cookies.get(portal.COOKIE_NAME, ""))
+    if not info or info[0] != "owner":
+        return HTMLResponse(_STATS_PAGE.format(body="""
+        <div class="card"><p>These counts are for the owner only.</p>
+        <p><a href="/files">Sign in to the file portal</a> with the owner
+        password (no email), then come back here.</p></div>"""),
+            status_code=403)
+    s = stats_mod.summary()
+    rows = "".join(
+        f'<tr><td>{label}</td><td class="n"><strong>{value}</strong></td></tr>'
+        for label, value in (
+            ("Personal keys issued", s["keys_issued_total"]),
+            ("Accounts on file", s["accounts"]),
+            ("Keys with at least one tool call", s["keys_with_tool_call"]),
+            ("Keys with at least one successful signing",
+             s["keys_with_successful_sign"]),
+            ("Keys with at least one successful form fill",
+             s["keys_with_successful_fill"]),
+            ("Keys active in 2 or more separate weeks",
+             s["keys_active_2plus_weeks"]),
+        ))
+    body = f"""
+    <div class="card"><table>{rows}</table>
+    <p class="note">Counts and first-event timestamps only — the service never
+    records document contents, filenames, form values, IP addresses or user
+    agents. "Keys issued" counts each account once, when its first key was
+    created; re-issued keys do not add to it. The per-key figures count
+    accounts whose first tool call / signing / form fill has happened.
+    These files live on the same disk as the user accounts: if the host
+    wipes its filesystem (the free tier does, on spin-down), the counts
+    reset together with the accounts.</p>
+    <p class="note"><a href="/files">Back to your files</a></p></div>"""
+    return HTMLResponse(_STATS_PAGE.format(body=body))
+
+
 # --------------------------------------------------------------------------
 # Retention sweep. Uploads and download copies already expire via
 # portal.sweep_uploads()/sweep_downloads(), but those only ran when a
@@ -475,6 +536,7 @@ class UserGate:
 app = Starlette(routes=[
     *portal.portal_routes(),
     Route("/", root_page, methods=["GET"]),
+    Route("/stats", stats_page, methods=["GET"]),
     Route("/get-key", get_key_page, methods=["GET"]),
     Route("/get-key", get_key_issue, methods=["POST"]),
     Route("/d/{uuid}/{filename}", serve_download, methods=["GET"]),

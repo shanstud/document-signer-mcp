@@ -100,7 +100,7 @@ claude mcp add document-signer -- python3 /path/to/document-signer-mcp/server.py
     "document-signer": {
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/path/to/your/pdfs:/docs", "-e", "MCP_WORKDIR=/docs",
-               "ghcr.io/shanstud/document-signer-mcp:1.2.1"]
+               "ghcr.io/shanstud/document-signer-mcp:1.2.2"]
     }
   }
 }
@@ -153,6 +153,7 @@ python3 tests/test_round3_expiry.py  # download access expires at exactly 60 min
 python3 tests/test_multiuser.py      # hosted multi-user: /get-key, per-user isolation, quotas, flattening
 python3 tests/test_round5.py         # anchor fit (long names), date_anchor + tz, preview image, find_signature_spots, initials, summary page
 python3 tests/test_round5b.py        # automatic "Date:" placement with fallbacks, DS_DEFAULT_TZ chain
+python3 tests/test_round6.py         # tool titles + behaviour annotations on every tool, bundle icon + privacy_policies
 ```
 
 ## Privacy & terms

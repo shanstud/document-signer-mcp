@@ -4,7 +4,7 @@
   "name": "io.github.shanstud/document-signer",
   "packages": [
     {
-      "identifier": "ghcr.io/shanstud/document-signer-mcp:1.2.1",
+      "identifier": "ghcr.io/shanstud/document-signer-mcp:1.2.2",
       "registryType": "oci",
       "transport": {
         "type": "stdio"
@@ -15,5 +15,5 @@
     "source": "github",
     "url": "https://github.com/shanstud/document-signer-mcp"
   },
-  "version": "1.2.1"
+  "version": "1.2.2"
 }

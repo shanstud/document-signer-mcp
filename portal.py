@@ -255,6 +255,12 @@ async def files_page(request: Request) -> HTMLResponse:
                  f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Delete</button></form></td></tr>")
     if not rows:
         rows = '<tr><td colspan="3">No uploaded files right now.</td></tr>'
+    session = _session_info(request.cookies.get(COOKIE_NAME, ""))
+    stats_link = ""
+    if session and session[0] == "owner":
+        stats_link = ('<div class="card"><p class="note">Owner: '
+                      '<a href="/stats">activation stats</a> '
+                      '(counts only, no document data).</p></div>')
     body = f"""
     <div class="card"><form method="post" action="/files/upload" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{csrf}">
@@ -265,6 +271,7 @@ async def files_page(request: Request) -> HTMLResponse:
     <div class="card"><table><tr><th>File</th><th>Size / age</th><th></th></tr>{rows}</table>
     <form method="post" action="/files/delete-all" style="margin-top:.6rem">
     <input type="hidden" name="csrf" value="{csrf}"><button type="submit">Delete all files</button></form></div>
+    {stats_link}
     <form method="post" action="/files/logout"><button type="submit">Sign out</button></form>"""
     return HTMLResponse(_PAGE.format(body=body))
 
