@@ -18,16 +18,17 @@ Then just ask: *"Sign contract.pdf where it says 'Signature:', with my name, and
 
 There are two ways to run this server, and they are **not** the same on privacy. Pick knowingly:
 
-|  | **Local** (Claude Desktop .mcpb, stdio, Docker) | **Hosted connector** (cloud, e.g. Claude.ai custom connector) — **experimental, single-owner demo** |
+|  | **Local** (Claude Desktop .mcpb, stdio, Docker) | **Hosted connector** (cloud, e.g. Claude.ai custom connector) |
 | --- | --- | --- |
 | Where files are processed | On your own computer | On the server hosting the connector |
 | Do files leave your device? | **No — 100% private** | Yes — they are processed on that server |
 | Install | One-click .mcpb | Zero install — just connect |
 | Getting results back | Files written next to your originals | Tool results include a download link for the finished file |
 | File retention | Your files, your disk | Uploads and results auto-delete within 1 hour |
-| Best for | The original Document Signer promise: *your document never leaves your device* | The owner's own testing of the hosted workflow |
+| Best for | The original Document Signer promise: *your document never leaves your device* | Using the connector in the cloud with nothing to install — bring your own free key |
+| Access | Runs on your machine | A free personal key from the [key page](https://document-signer-mcp.onrender.com/get-key) — your files are private to your key |
 
-**About the hosted connector, plainly:** it is an **experimental, single-owner demo**, not a public multi-user service. The files and download links on it are for the owner's own testing, there is no per-user isolation yet, and its access key is private — it must not be shared. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
+**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://document-signer-mcp.onrender.com/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://document-signer-mcp.onrender.com/mcp`; API key = your key), then upload PDFs at the [files page](https://document-signer-mcp.onrender.com/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list, open or download your files, and download links stop working for anyone holding a different key. Only the SHA-256 hash of your key is stored. Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
 
 One honest qualification for the local mode: PDF processing happens on your machine. What you type to your AI assistant is handled by your AI provider as usual.
 
@@ -35,9 +36,9 @@ One honest qualification for the local mode: PDF processing happens on your mach
 
 | Tool | What it does |
 | --- | --- |
-| `sign_pdf` | Places a signature (typed name or signature image) on a PDF page, with optional date stamp. Never overwrites the original. Supports **anchor placement**: give the label printed on the page (e.g. `anchor="Signature:"`) and the signature is placed right beside it, on the line — no coordinates to guess. If the anchor text isn't on the page, the tool errors instead of misplacing the signature. If the anchor appears **more than once**, the tool refuses to guess and lists every match — pick one with `anchor_index` (1-based), nudge it with `offset_x` / `offset_y`, preview everything with `dry_run=true` (writes nothing), or sign several places in one call with `placements` (a JSON list of page/anchor/anchor_index/offsets). |
-| `list_form_fields` | Lists a PDF's fillable form fields (standard AcroForm): name, type (text / checkbox / radio / choice) and current value. Flat or scanned PDFs are honestly reported as having no fillable fields. |
-| `fill_form` | Fills form fields from a JSON object (`{"Full name": "Alex Example", "Agree": true}`) and writes the filled copy (default output: `<name>-filled.pdf`). An unknown field name is an error that lists the real fields — nothing is written. In hosted mode the result carries a download link, like the other tools. |
+| `sign_pdf` | Places a signature (typed name or signature image) on a PDF page, with optional date stamp. Never overwrites the original. Typed names are rendered in the **Great Vibes** handwriting font — the same font the web app uses for typed signatures. Supports **anchor placement**: give the label printed on the page (e.g. `anchor="Signature:"`) and the signature is placed right beside it, on the line — no coordinates to guess. Anchor matching is case-insensitive and whitespace-tolerant (`"signature :"` finds `Signature:`). If the anchor text isn't on the page, the tool errors instead of misplacing the signature. If the anchor appears **more than once**, the tool refuses to guess and lists every match — pick one with `anchor_index` (1-based), nudge it with `offset_x` / `offset_y`, preview everything with `dry_run=true` (writes nothing), or sign several places in one call with `placements` (a JSON list of page/anchor/anchor_index/offsets). If the PDF's form fields are already filled in, they are **flattened into the page before signing** so the values can't be edited under the signature — the result text says when this happens. |
+| `list_form_fields` | Lists a PDF's fillable form fields (standard AcroForm): name, type (text / checkbox / radio / choice), whether the field is required, and current value. Flat or scanned PDFs are honestly reported as having no fillable fields. |
+| `fill_form` | Fills form fields from a JSON object (`{"Full name": "Alex Example", "Agree": true}`) and writes the filled copy (default output: `<name>-filled.pdf`). An unknown field name is an error that lists the real fields — nothing is written. Pass `flatten=true` to bake the values into the page and remove the fields, so the finished document can't be edited as a form. In hosted mode the result carries a download link, like the other tools. |
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
@@ -120,6 +121,8 @@ The end-to-end flow, as you would ask for it in the chat:
 
 Form filling follows the same shape: *"List the form fields in intake.pdf"* → *"Fill Full name with Alex Example, Start date with 2027-01-15, and tick Agree — give me the filled file back."*
 
+Form filling works on PDFs with real fillable form fields. Scanned or flattened forms have no fields to fill — for those, sign and annotate as usual.
+
 ## Remote use (ChatGPT and other hosted connectors)
 
 ChatGPT connectors need a **public HTTPS** MCP endpoint. This server speaks streamable HTTP — run it anywhere that hosts a small Python app or a Docker container:
@@ -145,8 +148,16 @@ pip install -r requirements.txt
 python3 tests/test_mcp.py            # drives the server over stdio like a real MCP client
 python3 tests/test_round2.py         # anchor ambiguity/index/offsets/dry_run/placements + form tools
 python3 tests/test_hosted_round2.py  # hosted mode: background retention sweep, 410 expiry page, tools over HTTP
+python3 tests/test_round3_expiry.py  # download access expires at exactly 60 minutes, sweep-independent
+python3 tests/test_multiuser.py      # hosted multi-user: /get-key, per-user isolation, quotas, flattening
 ```
+
+## Feedback
+
+Found a bug, or is something missing? [Open an issue](https://github.com/shanstud/document-signer-mcp/issues) and tell us what broke or what you needed and couldn't do — real reports from real use are what this project improves on.
 
 ## Licence
 
 MIT © 2026 Zee Lalani. Docusign is a trademark of Docusign, Inc.; this project is independent and not affiliated with or endorsed by Docusign, Inc.
+
+Typed signatures are rendered in **Great Vibes** (© 2015 The Great Vibes Pro Project Authors), licensed under the SIL Open Font License, Version 1.1 — the font file and its licence text live in `assets/` (`GreatVibes-Regular.ttf`, `OFL.txt`).
