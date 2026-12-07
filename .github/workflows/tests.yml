@@ -37,3 +37,7 @@ jobs:
         run: python tests/test_round5b.py
       - name: Round-5b suite (auto date anchor, DS_DEFAULT_TZ chain)
         run: python tests/test_round5b.py
+      - name: Growth instrumentation suite (activation stats, /stats readout)
+        run: python tests/test_stats.py
+      - name: Round-6 suite (tool titles + annotations, bundle icon/privacy)
+        run: python tests/test_round6.py
