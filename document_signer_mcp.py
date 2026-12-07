@@ -16,14 +16,21 @@ Environment:
                    without it, HTTP mode refuses to bind beyond localhost
   MCP_HTTP_HOST    bind host for HTTP mode (default 127.0.0.1, or 0.0.0.0 with a token)
   MCP_WORKDIR      if set, every tool path must resolve inside this directory
+  MCP_PUBLIC_BASE_URL  if set, sign/merge/split results also carry a public
+                   download URL ({base}/d/<uuid>/<filename>) for the finished
+                   file; hosted_server.py serves those and expires the copies
+                   after 1 hour, alongside portal uploads
 
 Requires: pip install -r requirements.txt
 """
 import argparse
 import datetime
 import io
+import math
 import os
+import shutil
 import sys
+import uuid
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import Icon
@@ -81,6 +88,116 @@ def _open_reader(path: str) -> PdfReader:
     return reader
 
 
+def _char_width(ch: str, font_dict, font_size: float) -> float:
+    """Width of one character in unscaled text units (before the text
+    matrix's own scale): font /Widths first, reportlab metrics for the
+    standard fonts second, a half-em guess last."""
+    try:
+        widths = font_dict["/Widths"]
+        first = int(font_dict["/FirstChar"])
+        idx = ord(ch) - first
+        if 0 <= idx < len(widths):
+            return float(widths[idx]) / 1000.0 * font_size
+    except Exception:
+        pass
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        base = str(font_dict.get("/BaseFont", "")).lstrip("/")
+        if "+" in base:  # subset prefix, e.g. ABCDEF+Helvetica-Bold
+            base = base.split("+", 1)[1]
+        if base in pdfmetrics.getRegisteredFontNames() or base in (
+                "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+                "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+                "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"):
+            return pdfmetrics.stringWidth(ch, base, font_size)
+    except Exception:
+        pass
+    return font_size * 0.5
+
+
+def _find_anchor(page, anchor: str):
+    """Locate `anchor` text on a PDF page using pypdf text extraction with
+    positions. Returns (end_x, baseline_y) in page user-space points — the
+    point immediately after the anchor text on its baseline — or None if the
+    anchor does not appear on the page."""
+    segments = []
+
+    def visitor(text, cm, tm, font_dict, font_size):
+        if not text:
+            return
+        # Combine the text matrix with the current transformation matrix.
+        a = tm[0] * cm[0] + tm[1] * cm[2]
+        b = tm[0] * cm[1] + tm[1] * cm[3]
+        e = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
+        f = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+        xscale = math.hypot(a, b) or 1.0
+        segments.append({"text": text, "x": e, "y": f, "xscale": xscale,
+                         "font_dict": font_dict, "font_size": font_size})
+
+    page.extract_text(visitor_text=visitor)
+    if not segments:
+        return None
+
+    # Group segments into lines by baseline y, then order each line by x.
+    segments.sort(key=lambda s: (-s["y"], s["x"]))
+    lines = []
+    for seg in segments:
+        if lines and abs(seg["y"] - lines[-1][0]["y"]) <= 2.0:
+            lines[-1].append(seg)
+        else:
+            lines.append([seg])
+
+    for line in lines:
+        line.sort(key=lambda s: s["x"])
+        chars = []  # (char, x_start, x_end)
+        for seg in line:
+            x = seg["x"]
+            for ch in seg["text"]:
+                w = _char_width(ch, seg["font_dict"], seg["font_size"]) * seg["xscale"]
+                chars.append((ch, x, x + w))
+                x += w
+        text = "".join(c[0] for c in chars)
+        for haystack, needle in ((text, anchor), (text.lower(), anchor.lower())):
+            idx = haystack.find(needle)
+            if idx >= 0:
+                end = idx + len(needle) - 1
+                return chars[end][2], line[0]["y"]
+    return None
+
+
+def _public_download_url(output_path: str):
+    """When MCP_PUBLIC_BASE_URL is set (hosted mode), copy the output into
+    <workdir>/d/<uuid>/ and return its public download URL, so a chat client
+    can hand the finished file back to the user. The portal's sweep expires
+    these copies on the same 1-hour retention as uploads. Returns None when
+    no public base URL is configured (local/stdio mode)."""
+    base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
+    if not base:
+        return None
+    try:
+        src = os.path.realpath(output_path)
+        root = os.path.realpath(_WORKDIR) if _WORKDIR else os.path.dirname(src)
+        uid = uuid.uuid4().hex
+        dest_dir = os.path.join(root, "d", uid)
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copyfile(src, os.path.join(dest_dir, os.path.basename(src)))
+        return f"{base}/d/{uid}/{os.path.basename(src)}"
+    except OSError:
+        return None
+
+
+def _with_download(result: str, output_paths) -> str:
+    if isinstance(output_paths, str):
+        output_paths = [output_paths]
+    urls = [u for u in (_public_download_url(p) for p in output_paths) if u]
+    if not urls:
+        return result
+    if len(urls) == 1:
+        return result + f"\nDownload the finished file here: {urls[0]}"
+    listing = "\n".join(f"  {u}" for u in urls)
+    return result + f"\nDownload the finished files here:\n{listing}"
+
+
 @mcp.tool()
 def pdf_info(input_path: str) -> str:
     """Report a PDF's page count, encryption status and page sizes.
@@ -103,7 +220,7 @@ def pdf_info(input_path: str) -> str:
 @mcp.tool()
 def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image: str = "",
              page: str = "last", position: str = "bottom-right", width: float = 180,
-             add_date: bool = False, x: float = -1, y: float = -1) -> str:
+             add_date: bool = False, x: float = -1, y: float = -1, anchor: str = "") -> str:
     """Place a signature on a PDF and write the signed copy to output_path.
 
     IMPORTANT — before calling this tool you must have confirmed with the user:
@@ -115,6 +232,14 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
       signature_image: path to a PNG/JPG image of a handwritten signature
 
     Placement:
+      anchor:   PREFERRED when the page has a signature label. Give the label
+                text exactly as printed on the page, e.g. anchor="Signature:" —
+                the signature is placed immediately to the right of that text,
+                on the same line, sized to fit beside it (width capped at
+                180 pts). If the anchor text is not found on the chosen page
+                the tool errors and signs nothing, so a signature is never
+                silently misplaced. When anchor is given it wins over
+                `position` (explicit x/y still override).
       page:     1-based page number or "last" (default "last")
       position: bottom-right | bottom-left | top-right | top-left
       width:    signature width in PDF points (default 180)
@@ -141,16 +266,33 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
         raise ValueError(f"Page {page} is out of range — the PDF has {n} page(s).")
 
     pg = reader.pages[page_idx]
-    page_w, page_h = float(pg.mediabox.width), float(pg.mediabox.height)
+    raw_w, raw_h = float(pg.mediabox.width), float(pg.mediabox.height)
+    page_w, page_h = raw_w, raw_h
     if pg.rotation % 180 == 90:
         # A 90/270-degree rotated page displays with width and height swapped;
         # place against the displayed size.
         page_w, page_h = page_h, page_w
 
+    anchor_mode = bool(anchor)
+    anchor_hit = None
+    if anchor_mode:
+        anchor_hit = _find_anchor(pg, anchor)
+        if anchor_hit is None:
+            raise ValueError(
+                f'Anchor text "{anchor}" was not found on page {page_idx + 1} — '
+                f"nothing was signed. Check the exact wording on the page "
+                f"(use pdf_info / read the page text), or place by position "
+                f"or x/y instead.")
+        # Anchor coordinates are in the page's own (unrotated) user space,
+        # so the overlay is built at the true mediabox size.
+        page_w, page_h = raw_w, raw_h
+
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(page_w, page_h))
     margin = 48
     w = float(width)
+    if anchor_mode:
+        w = min(w, 180.0)
     if signature_image:
         from PIL import Image
         if not os.path.isfile(signature_image):
@@ -161,18 +303,29 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
     else:
         font_name, font_size = "Times-Italic", 28
         text_w = pdfmetrics.stringWidth(name, font_name, font_size)
-        w = max(w, text_w + 8)
+        w = text_w + 8 if anchor_mode else max(w, text_w + 8)
         h = font_size * 1.3
 
-    positions = {
-        "bottom-right": (page_w - margin - w, margin),
-        "bottom-left": (margin, margin),
-        "top-right": (page_w - margin - w, page_h - margin - h),
-        "top-left": (margin, page_h - margin - h),
-    }
-    if position not in positions:
-        raise ValueError(f"position must be one of {sorted(positions)}")
-    px, py = positions[position]
+    if anchor_mode:
+        end_x, baseline_y = anchor_hit
+        if signature_image:
+            # Ink sits on the anchor's line: just right of the label, with
+            # the image's lower portion crossing the baseline like real ink.
+            px = end_x + 6
+            py = baseline_y - h * 0.18
+        else:
+            px = end_x + 2
+            py = baseline_y - 8  # drawString baseline (py + 8) = anchor baseline
+    else:
+        positions = {
+            "bottom-right": (page_w - margin - w, margin),
+            "bottom-left": (margin, margin),
+            "top-right": (page_w - margin - w, page_h - margin - h),
+            "top-left": (margin, page_h - margin - h),
+        }
+        if position not in positions:
+            raise ValueError(f"position must be one of {sorted(positions)}")
+        px, py = positions[position]
     if x >= 0:
         px = float(x)
     if y >= 0:
@@ -201,8 +354,9 @@ def sign_pdf(input_path: str, output_path: str, name: str = "", signature_image:
     writer.pages[page_idx].merge_page(overlay)
     with open(output_path, "wb") as f:
         writer.write(f)
-    return (f"Signed page {page_idx + 1} of {n} -> {output_path} "
-            f"(visual signature only — not a certified digital signature)")
+    return _with_download(
+        f"Signed page {page_idx + 1} of {n} -> {output_path} "
+        f"(visual signature only — not a certified digital signature)", output_path)
 
 
 @mcp.tool()
@@ -221,7 +375,8 @@ def merge_pdfs(input_paths: list[str], output_path: str) -> str:
             total += 1
     with open(output_path, "wb") as f:
         writer.write(f)
-    return f"Merged {len(input_paths)} PDFs ({total} pages) -> {output_path}"
+    return _with_download(
+        f"Merged {len(input_paths)} PDFs ({total} pages) -> {output_path}", output_path)
 
 
 @mcp.tool()
@@ -251,7 +406,7 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
             w.add_page(page)
             with open(target, "wb") as f:
                 w.write(f)
-        return f"Split {total} pages -> {output_path}/"
+        return _with_download(f"Split {total} pages -> {output_path}/", targets)
     if not pages:
         raise ValueError('Give pages like "1-3,5", or set each=True.')
     idx = []
@@ -270,7 +425,7 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
         writer.add_page(reader.pages[p - 1])
     with open(output_path, "wb") as f:
         writer.write(f)
-    return f"Extracted pages {pages} -> {output_path}"
+    return _with_download(f"Extracted pages {pages} -> {output_path}", output_path)
 
 
 def main():

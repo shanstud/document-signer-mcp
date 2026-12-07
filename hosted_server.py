@@ -9,6 +9,9 @@ Same tools as document_signer_mcp.py, packaged for a public host (e.g. Render):
 - tool paths stay confined to $MCP_WORKDIR (enforced by document_signer_mcp)
 - a private file portal (portal.py) at /files lets the owner upload PDFs,
   download results and delete files; uploads auto-delete after 1 hour
+- tool results include a public download URL (GET /d/{uuid}/{filename},
+  served from <workdir>/d/<uuid>/) so chat users get their finished file
+  back; those copies expire on the same 1-hour retention as uploads
 - one extra hosted-only tool, list_files, shows what the tools can open
 
 The stdio / Claude Desktop entrypoint (server.py) is unaffected.
@@ -26,6 +29,10 @@ if not os.environ.get("PORTAL_PASSWORD") or not os.environ.get("PORTAL_SECRET"):
 ALLOWED = [h.strip() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
 if not ALLOWED:
     sys.exit("MCP_ALLOWED_HOSTS is required for hosted mode (comma-separated hostnames)")
+
+# Tool results carry a public download URL for the finished file (served by
+# the /d route below) so chat users can actually get their signed PDF back.
+os.environ.setdefault("MCP_PUBLIC_BASE_URL", "https://document-signer-mcp.onrender.com")
 
 import document_signer_mcp as dsm
 import portal
@@ -60,13 +67,33 @@ dsm.mcp.settings.transport_security = TransportSecuritySettings(
 dsm.mcp.settings.host = "0.0.0.0"
 dsm.mcp.settings.port = int(os.environ.get("PORT", "10000"))
 
+import re
+
 import uvicorn
 from contextlib import asynccontextmanager
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
-from starlette.routing import Mount
+from starlette.requests import Request
+from starlette.responses import FileResponse, PlainTextResponse
+from starlette.routing import Mount, Route
 
 mcp_app = dsm.mcp.streamable_http_app()
+
+
+async def serve_download(request: Request):
+    """GET /d/{uuid}/{filename} — public-by-unguessable-uuid download of a
+    finished file the MCP tools produced. No listing, no other paths: a
+    wrong uuid or filename is a 404. Copies expire via portal.sweep_downloads
+    on the same 1-hour retention as uploads."""
+    portal.sweep_downloads()
+    uid = request.path_params["uuid"]
+    name = os.path.basename(request.path_params["filename"])
+    if not re.fullmatch(r"[0-9a-f]{32}", uid) or not name:
+        return PlainTextResponse("not found", status_code=404)
+    folder = os.path.realpath(os.path.join(portal.DL_DIR, uid)) if portal.DL_DIR else ""
+    path = os.path.realpath(os.path.join(folder, name)) if folder else ""
+    if not folder or os.path.dirname(path) != folder or not os.path.isfile(path):
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(path, filename=name)
 
 
 @asynccontextmanager
@@ -90,7 +117,11 @@ class BearerGate:
         await self.app(scope, receive, send)
 
 
-app = Starlette(routes=[*portal.portal_routes(), Mount("/", app=mcp_app)], lifespan=lifespan)
+app = Starlette(routes=[
+    *portal.portal_routes(),
+    Route("/d/{uuid}/{filename}", serve_download, methods=["GET"]),
+    Mount("/", app=mcp_app),
+], lifespan=lifespan)
 app.add_middleware(BearerGate)
 
 if __name__ == "__main__":

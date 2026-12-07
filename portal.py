@@ -24,6 +24,9 @@ from starlette.routing import Route
 
 WORKDIR = os.environ.get("MCP_WORKDIR", "")
 UPLOAD_DIR = os.path.join(WORKDIR, "uploads") if WORKDIR else ""
+# Public download copies written by the MCP tools (see _public_download_url
+# in document_signer_mcp.py): <workdir>/d/<uuid>/<filename>, served at /d/...
+DL_DIR = os.path.join(WORKDIR, "d") if WORKDIR else ""
 PORTAL_PASSWORD = os.environ.get("PORTAL_PASSWORD", "")
 PORTAL_SECRET = os.environ.get("PORTAL_SECRET", "")
 RETENTION_SECONDS = 3600
@@ -70,8 +73,31 @@ def _check_csrf(request: Request, form) -> bool:
     return hmac.compare_digest(form.get("csrf", ""), _csrf_token(cookie))
 
 
+def sweep_downloads() -> None:
+    """Delete public download copies (<workdir>/d/<uuid>/...) once every file
+    in the uuid folder is older than the retention window — the same 1-hour
+    expiry uploads get. Empty uuid folders are removed too."""
+    if not DL_DIR or not os.path.isdir(DL_DIR):
+        return
+    cutoff = time.time() - RETENTION_SECONDS
+    for uid in os.listdir(DL_DIR):
+        dpath = os.path.join(DL_DIR, uid)
+        if not os.path.isdir(dpath):
+            continue
+        try:
+            files = [os.path.join(dpath, n) for n in os.listdir(dpath)
+                     if os.path.isfile(os.path.join(dpath, n))]
+            if all(os.path.getmtime(f) < cutoff for f in files):
+                for f in files:
+                    os.remove(f)
+                os.rmdir(dpath)
+        except OSError:
+            pass
+
+
 def sweep_uploads() -> None:
     """Delete uploads older than the retention window."""
+    sweep_downloads()
     if not UPLOAD_DIR or not os.path.isdir(UPLOAD_DIR):
         return
     cutoff = time.time() - RETENTION_SECONDS
