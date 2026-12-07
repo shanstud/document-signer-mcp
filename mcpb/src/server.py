@@ -24,17 +24,22 @@ Environment:
 Requires: pip install -r requirements.txt
 """
 import argparse
+import contextvars
 import datetime
 import io
+import json
 import math
 import os
 import shutil
 import sys
+import threading
+import time
 import uuid
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import Icon
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, NameObject
 
 mcp = FastMCP(
     "document-signer",
@@ -51,11 +56,169 @@ mcp = FastMCP(
 
 _WORKDIR = os.environ.get("MCP_WORKDIR", "")
 
+# ---------------------------------------------------------------------------
+# Hosted multi-user context (round 4). hosted_server.py authenticates every
+# /mcp request and calls set_user_context() for it; the tools below then
+# confine that caller to their own workspace and apply the hosted quotas.
+# In stdio / local mode no context is ever set and every tool behaves
+# exactly as before.
+#
+#   user_id  "" in local mode; "owner" for Zee's MCP_HTTP_TOKEN; otherwise
+#            the per-user id from users.py ("u_<hex>").
+#   base     directory relative tool paths resolve against: the user's own
+#            workspace folder; "" for the owner (legacy cwd-relative paths
+#            like "demo-files/contract.pdf" keep working unchanged).
+#   confine  directory every resolved path must stay inside: the user's
+#            workspace; $MCP_WORKDIR for the owner / local HTTP mode.
+# ---------------------------------------------------------------------------
+_CTX_USER_ID: contextvars.ContextVar = contextvars.ContextVar("ds_user_id", default="")
+_CTX_BASE: contextvars.ContextVar = contextvars.ContextVar("ds_base", default="")
+_CTX_CONFINE: contextvars.ContextVar = contextvars.ContextVar("ds_confine", default="")
+
+
+def set_user_context(user_id: str, base_dir: str, confine_dir: str):
+    """Called by hosted_server.py per authenticated request. Returns the
+    context tokens; pass them to reset_user_context() when done."""
+    return (_CTX_USER_ID.set(user_id or ""),
+            _CTX_BASE.set(base_dir or ""),
+            _CTX_CONFINE.set(confine_dir or ""))
+
+
+def reset_user_context(tokens) -> None:
+    for var, tok in zip((_CTX_USER_ID, _CTX_BASE, _CTX_CONFINE), tokens):
+        var.reset(tok)
+
+
+def current_user_id() -> str:
+    return _CTX_USER_ID.get()
+
+
+def current_confine_root() -> str:
+    return _CTX_CONFINE.get() or _WORKDIR
+
+
+def _in_hosted_mode() -> bool:
+    return bool(_CTX_USER_ID.get())
+
+
+def _confine_root() -> str:
+    return _CTX_CONFINE.get() or _WORKDIR
+
+
+def _resolve(path: str) -> str:
+    """Resolve an INPUT path for the current caller: in hosted mode a
+    relative path is read against the caller's base directory (list_files
+    returns paths like "uploads/contract.pdf"). Absolute paths and local
+    mode pass through unchanged."""
+    base = _CTX_BASE.get()
+    if base and path and not os.path.isabs(path):
+        return os.path.join(base, path)
+    return path
+
+
+def _resolve_output(path: str) -> str:
+    """Resolve an OUTPUT path for the current caller. Hosted mode: a BARE
+    filename (no directory part) lands in the caller's outputs/ folder —
+    this fixes the old trap where a sensible output name like "signed.pdf"
+    failed the workdir check (Claude round-3 #4). Other relative paths
+    resolve against the caller's base; absolute paths pass through."""
+    if not _in_hosted_mode() or not path:
+        return path
+    if os.path.dirname(path) in ("", "."):
+        outdir = os.path.join(_confine_root(), "outputs")
+        os.makedirs(outdir, exist_ok=True)
+        return os.path.join(outdir, os.path.basename(path))
+    return _resolve(path)
+
+
+# ---------------------------------------------------------------------------
+# Hosted quotas (round 4): human-readable errors, never stack traces.
+# Applied only when a hosted user context is active.
+# ---------------------------------------------------------------------------
+MAX_FILE_BYTES = 20 * 1024 * 1024          # per file
+MAX_WORKSPACE_BYTES = 50 * 1024 * 1024     # per user
+MAX_PAGES = 200                            # per operation
+RATE_LIMIT_PER_MIN = int(os.environ.get("DS_RATE_LIMIT_PER_MIN", "60"))
+
+_rate_lock = threading.Lock()
+_rate_hits: dict = {}
+
+
+def _gate_rate() -> None:
+    if not _in_hosted_mode():
+        return
+    user = _CTX_USER_ID.get()
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(user, []) if now - t < 60.0]
+        if len(hits) >= RATE_LIMIT_PER_MIN:
+            _rate_hits[user] = hits
+            raise ValueError(
+                f"Rate limit reached: the hosted service allows "
+                f"{RATE_LIMIT_PER_MIN} tool calls per minute per user. "
+                f"Wait a few seconds and try again.")
+        hits.append(now)
+        _rate_hits[user] = hits
+
+
+def _gate_file_size(path: str) -> None:
+    if not _in_hosted_mode():
+        return
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size > MAX_FILE_BYTES:
+        raise ValueError(
+            f"{os.path.basename(path)} is {size / 1048576:.1f} MB — larger than "
+            f"the hosted limit of 20 MB per file. Split or compress it first; "
+            f"hosted files are also deleted automatically one hour after upload.")
+
+
+def _gate_pages(count: int, what: str = "document") -> None:
+    if not _in_hosted_mode():
+        return
+    if count > MAX_PAGES:
+        raise ValueError(
+            f"That {what} has {count} pages — the hosted limit is "
+            f"{MAX_PAGES} pages per operation. Split it into smaller parts first.")
+
+
+def _workspace_usage() -> int:
+    root = _confine_root()
+    total = 0
+    if not root or not os.path.isdir(root):
+        return 0
+    # The owner's workspace is the whole workdir MINUS the users/ subtree —
+    # each user has their own 50 MB cap, and one user's files must never
+    # count against (or block) the owner or anyone else.
+    skip_users = bool(_WORKDIR) and os.path.realpath(root) == os.path.realpath(_WORKDIR)
+    for dirpath, dirs, files in os.walk(root):
+        if skip_users and os.path.realpath(dirpath) == os.path.realpath(root):
+            dirs[:] = [d for d in dirs if d != "users"]
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
+    return total
+
+
+def _gate_storage(extra_bytes: int = 0) -> None:
+    if not _in_hosted_mode():
+        return
+    if _workspace_usage() + extra_bytes > MAX_WORKSPACE_BYTES:
+        raise ValueError(
+            "Your hosted workspace is full (50 MB limit per user). Files are "
+            "deleted automatically one hour after they are created — wait for "
+            "older files to expire, or work with smaller files.")
+
 
 def _within_workdir(path: str) -> None:
-    if not _WORKDIR:
+    root = _confine_root()
+    if not root:
         return
-    root = os.path.realpath(_WORKDIR)
+    root = os.path.realpath(root)
     if os.path.commonpath([os.path.realpath(path), root]) != root:
         raise ValueError(f"Path is outside the allowed working directory ({root}): {path}")
 
@@ -120,9 +283,11 @@ def _find_anchor_matches(page, anchor: str):
     text extraction with positions. Returns a list of matches in reading
     order (top line first, left to right within a line). Each match is a
     dict: end_x / baseline_y in page user-space points (the point
-    immediately after the anchor text, on its baseline) and line, the full
-    text of the line the match sits on. Empty list when the anchor does
-    not appear on the page."""
+    immediately after the anchor text, on its baseline), line (the full
+    text of the line the match sits on), start_x / font_size and bbox —
+    the anchor text's approximate bounding box (x0, y0, x1, y1). Matching
+    is case-insensitive and whitespace-normalised. Empty list when the
+    anchor does not appear on the page."""
     segments = []
 
     def visitor(text, cm, tm, font_dict, font_size):
@@ -150,32 +315,51 @@ def _find_anchor_matches(page, anchor: str):
         else:
             lines.append([seg])
 
+    # Matching is tolerant (round 4): case-insensitive and whitespace-
+    # normalised — "signature :" finds "Signature:", extra spaces in the
+    # document don't matter. Both the line text and the anchor are reduced
+    # to lowercase with ALL whitespace removed; an index map ties every
+    # normalised character back to its original char so positions stay
+    # exact. The refuse-to-guess rule for multiple matches is unchanged.
+    needle = "".join(ch for ch in anchor.lower() if not ch.isspace())
     matches = []
+    if not needle:
+        return matches
     for line in lines:
         line.sort(key=lambda s: s["x"])
-        chars = []  # (char, x_start, x_end)
+        chars = []  # (char, x_start, x_end, font_size)
         for seg in line:
             x = seg["x"]
             for ch in seg["text"]:
                 w = _char_width(ch, seg["font_dict"], seg["font_size"]) * seg["xscale"]
-                chars.append((ch, x, x + w))
+                chars.append((ch, x, x + w, float(seg["font_size"] or 0)))
                 x += w
         text = "".join(c[0] for c in chars)
-        for haystack, needle in ((text, anchor), (text.lower(), anchor.lower())):
-            found = []
-            start = 0
-            while True:
-                idx = haystack.find(needle, start)
-                if idx < 0:
-                    break
-                end = idx + len(needle) - 1
-                found.append({"end_x": chars[end][2],
-                              "baseline_y": line[0]["y"],
-                              "line": text.strip()})
-                start = idx + 1
-            if found:
-                matches.extend(found)
+        norm = []  # (normalised char, index into chars)
+        for ci, c in enumerate(chars):
+            if not c[0].isspace():
+                norm.append((c[0].lower(), ci))
+        norm_text = "".join(c for c, _ in norm)
+        start = 0
+        while True:
+            idx = norm_text.find(needle, start)
+            if idx < 0:
                 break
+            first = norm[idx][1]
+            last = norm[idx + len(needle) - 1][1]
+            fs = chars[first][3] or 10.0
+            matches.append({
+                "end_x": chars[last][2],
+                "baseline_y": line[0]["y"],
+                "line": text.strip(),
+                # Bounding box of the anchor text itself (approximate:
+                # baseline minus a quarter-em descender, plus one em up).
+                "start_x": chars[first][1],
+                "font_size": fs,
+                "bbox": (chars[first][1], line[0]["y"] - 0.25 * fs,
+                         chars[last][2], line[0]["y"] + fs),
+            })
+            start = idx + 1
     return matches
 
 
@@ -188,12 +372,46 @@ def _find_anchor(page, anchor: str):
     return found[0]["end_x"], found[0]["baseline_y"]
 
 
+_registry_lock = threading.Lock()
+
+
+def _record_download(root: str, uid: str, user_id: str, dest: str) -> None:
+    """Record a download copy in <server root>/downloads.json:
+    uuid -> {user, created, file, path}. hosted_server.py's /d/ route reads
+    this to enforce the 60-minute expiry from the recorded creation time and
+    to know which user a copy belongs to (one user's files never appear in
+    another's list_files). Best-effort: a failed record write never breaks
+    the tool call (the /d/ route falls back to the legacy on-disk layout
+    for owner copies)."""
+    try:
+        path = os.path.join(root, "downloads.json")
+        with _registry_lock:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            data[uid] = {"user": user_id or "owner", "created": time.time(),
+                         "file": os.path.basename(dest), "path": dest}
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def _public_download_url(output_path: str):
-    """When MCP_PUBLIC_BASE_URL is set (hosted mode), copy the output into
-    <workdir>/d/<uuid>/ and return its public download URL, so a chat client
-    can hand the finished file back to the user. The portal's sweep expires
-    these copies on the same 1-hour retention as uploads. Returns None when
-    no public base URL is configured (local/stdio mode)."""
+    """When MCP_PUBLIC_BASE_URL is set (hosted mode), copy the output into a
+    download folder and return its public download URL, so a chat client can
+    hand the finished file back to the user. Copies for regular users live
+    under their own workspace (users/<id>/d/<uuid>/); owner copies keep the
+    legacy <workdir>/d/<uuid>/ layout. Every copy is recorded in
+    downloads.json with its owner and creation time, and the copies expire
+    on the same 1-hour retention as uploads. Returns None when no public
+    base URL is configured (local/stdio mode)."""
     base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
     if not base:
         return None
@@ -201,9 +419,15 @@ def _public_download_url(output_path: str):
         src = os.path.realpath(output_path)
         root = os.path.realpath(_WORKDIR) if _WORKDIR else os.path.dirname(src)
         uid = uuid.uuid4().hex
-        dest_dir = os.path.join(root, "d", uid)
+        user_id = current_user_id()
+        if user_id and user_id != "owner":
+            dest_dir = os.path.join(root, "users", user_id, "d", uid)
+        else:
+            dest_dir = os.path.join(root, "d", uid)
         os.makedirs(dest_dir, exist_ok=True)
-        shutil.copyfile(src, os.path.join(dest_dir, os.path.basename(src)))
+        dest = os.path.join(dest_dir, os.path.basename(src))
+        shutil.copyfile(src, dest)
+        _record_download(root, uid, user_id, dest)
         return f"{base}/d/{uid}/{os.path.basename(src)}"
     except OSError:
         return None
@@ -227,8 +451,12 @@ def pdf_info(input_path: str) -> str:
 
     Use this before signing or splitting so placement and page choices are
     based on the real document."""
+    _gate_rate()
+    input_path = _resolve(input_path)
     if not os.path.isfile(input_path):
         raise ValueError(f"Input file not found: {input_path}")
+    _within_workdir(input_path)
+    _gate_file_size(input_path)
     reader = PdfReader(input_path)
     if reader.is_encrypted:
         return (f"{os.path.basename(input_path)}: encrypted: True — the file is "
@@ -238,6 +466,43 @@ def pdf_info(input_path: str) -> str:
     for i, page in enumerate(reader.pages, 1):
         lines.append(f"  page {i}: {float(page.mediabox.width):.0f} x {float(page.mediabox.height):.0f} pts")
     return "\n".join(lines)
+
+
+_TYPED_FONT_NAME = "GreatVibes"
+_FONT_DIR = os.path.dirname(os.path.abspath(__file__))
+_TYPED_FONT_PATHS = (
+    os.path.join(_FONT_DIR, "assets", "GreatVibes-Regular.ttf"),
+    os.path.join(_FONT_DIR, "..", "assets", "GreatVibes-Regular.ttf"),
+)
+_typed_font_ok = None  # None = not tried yet
+
+
+def _typed_font() -> str:
+    """The font for typed signatures: the bundled Great Vibes TTF — the
+    same handwriting font the web app uses by default for typed signatures
+    (SIL Open Font License 1.1; see assets/OFL.txt) — registered with
+    reportlab once. Falls back to the built-in Times-Italic if the bundled
+    font is missing or unreadable, so signing never breaks over a font."""
+    global _typed_font_ok
+    if _typed_font_ok is None:
+        _typed_font_ok = False
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        for path in _TYPED_FONT_PATHS:
+            try:
+                if os.path.isfile(path):
+                    pdfmetrics.registerFont(TTFont(_TYPED_FONT_NAME, path))
+                    _typed_font_ok = True
+                    break
+            except Exception:
+                continue
+    return _TYPED_FONT_NAME if _typed_font_ok else "Times-Italic"
+
+
+def _typed_font_size() -> int:
+    # Great Vibes designs small for its point size; 36pt reads like a real
+    # signature next to 10-12pt body text. Times-Italic keeps the old 28.
+    return 36 if _typed_font() == _TYPED_FONT_NAME else 28
 
 
 def _sig_geometry(name: str, signature_image: str, width: float, anchor_mode: bool):
@@ -256,8 +521,8 @@ def _sig_geometry(name: str, signature_image: str, width: float, anchor_mode: bo
         with Image.open(signature_image) as im:
             iw, ih = im.size
         return w, w * ih / iw
-    font_size = 28
-    text_w = pdfmetrics.stringWidth(name, "Times-Italic", font_size)
+    font_size = _typed_font_size()
+    text_w = pdfmetrics.stringWidth(name, _typed_font(), font_size)
     w = text_w + 8 if anchor_mode else max(w, text_w + 8)
     return w, font_size * 1.3
 
@@ -275,7 +540,7 @@ def _overlay_page(page_w: float, page_h: float, name: str, signature_image: str,
                     preserveAspectRatio=True)
     else:
         c.setFillColor(HexColor("#14213d"))
-        c.setFont("Times-Italic", 28)
+        c.setFont(_typed_font(), _typed_font_size())
         c.drawString(px + 4, py + 8, name)
     if add_date:
         c.setFillColor(HexColor("#333333"))
@@ -299,15 +564,19 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     goes. Never sign on assumption. The original file is never overwritten.
 
     Signature source — give exactly one of:
-      name:            a typed signature (the signer's name, rendered in italic)
+      name:            a typed signature (the signer's name, rendered in a
+                       handwriting font — Great Vibes, the same font the web
+                       app uses for typed signatures)
       signature_image: path to a PNG/JPG image of a handwritten signature
 
     Placement:
       anchor:   PREFERRED when the page has a signature label. Give the label
-                text exactly as printed on the page, e.g. anchor="Signature:" —
+                text as printed on the page, e.g. anchor="Signature:" —
                 the signature is placed immediately to the right of that text,
                 on the same line, sized to fit beside it (width capped at
-                180 pts). If the anchor text is not found on the chosen page
+                180 pts). Matching is forgiving: case-insensitive and
+                whitespace-normalised, so "signature :" finds "Signature:".
+                If the anchor text is not found on the chosen page
                 the tool errors and signs nothing, so a signature is never
                 silently misplaced. When anchor is given it wins over
                 `position` (explicit x/y still override).
@@ -335,6 +604,14 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 The ambiguity rule applies per item. When placements is
                 given, the single-placement parameters are ignored.
 
+    output_path: on the hosted connector, a BARE filename (e.g. "signed.pdf")
+    is fine — the file lands in your outputs/ folder and list_files shows it
+    there. Paths with directories must stay inside your own workspace.
+
+    If the PDF's form fields are already filled in, they are flattened into
+    the page before signing (the values become un-editable) and the result
+    text says so. Empty, unfilled fields are left fillable.
+
     This places a visual signature, like signing a printed page. It is NOT a
     certified digital signature and provides no identity verification or audit
     trail — say so if the user's situation may require one. Note: if the PDF
@@ -342,13 +619,21 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     invalidate that signature — warn the user before proceeding."""
     import json as _json
 
+    _gate_rate()
     if bool(name) == bool(signature_image):
         raise ValueError("Give exactly one of `name` or `signature_image`.")
+    input_path = _resolve(input_path)
+    if signature_image:
+        signature_image = _resolve(signature_image)
     if not os.path.isfile(input_path):
         raise ValueError(f"Input file not found: {input_path}")
     _within_workdir(input_path)
+    _gate_file_size(input_path)
+    if signature_image:
+        _gate_file_size(signature_image)
     reader = _open_reader(input_path)
     n = len(reader.pages)
+    _gate_pages(n)
 
     # ---- Build the job list: one job per signature to place ----
     jobs = []
@@ -421,7 +706,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     f'  #{i}: page {job["page_idx"] + 1}, anchor ends at '
                     f'x={m["end_x"]:.0f}, baseline y={m["baseline_y"]:.0f} — '
                     f'line: "{m["line"][:80]}"'
-                    for i, m in enumerate(matches, 1))
+                    for i, m in enumerate(matches[:10], 1))
+                if len(matches) > 10:
+                    listing += (f"\n  … and {len(matches) - 10} more "
+                                f"({len(matches)} matches in total)")
                 raise ValueError(
                     f'Anchor text "{job["anchor"]}" matches {len(matches)} times on '
                     f'page {job["page_idx"] + 1} — refusing to guess which one to '
@@ -461,7 +749,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     if signature_image else f'typed name "{name}"')
         lines = [f"Dry run for {os.path.basename(input_path)} — nothing was signed "
                  f"and no file was written.",
-                 f"Document: {n} page(s). Signature source: {src_desc}."]
+                 f"Document: {n} page(s). Signature source: {src_desc}.",
+                 "Coordinates: PDF points, origin at the BOTTOM-LEFT of each "
+                 "page; y is measured upward. Each match lists the anchor "
+                 "text's bounding box as bbox=(x0, y0, x1, y1)."]
         for job in jobs:
             lines.append(f"Page {job['page_idx'] + 1} "
                          f"({job['page_w']:.0f} x {job['page_h']:.0f} pts):")
@@ -471,11 +762,17 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                              f"{job['w']:.0f} x {job['h']:.0f} pts")
             else:
                 matches = job["matches"]
-                lines.append(f'  anchor "{job["anchor"]}": {len(matches)} match(es)')
-                for i, m in enumerate(matches, 1):
+                lines.append(f'  anchor "{job["anchor"]}": {len(matches)} match(es) in total')
+                for i, m in enumerate(matches[:10], 1):
+                    bx = m["bbox"]
                     lines.append(f"    #{i}: anchor ends at x={m['end_x']:.0f}, "
-                                 f"baseline y={m['baseline_y']:.0f} — "
-                                 f"line: \"{m['line'][:80]}\"")
+                                 f"baseline y={m['baseline_y']:.0f}, "
+                                 f"bbox=({bx[0]:.0f}, {bx[1]:.0f}, {bx[2]:.0f}, "
+                                 f"{bx[3]:.0f}) — line: \"{m['line'][:80]}\"")
+                if len(matches) > 10:
+                    lines.append(f"    … and {len(matches) - 10} more "
+                                 f"({len(matches)} matches in total; only the "
+                                 f"first 10 are listed)")
                 if len(matches) > 1 and not job["anchor_index"]:
                     lines.append("  AMBIGUOUS — pass anchor_index to choose one; a "
                                  "real (non-dry) run would refuse to guess.")
@@ -488,9 +785,20 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
 
     if not output_path:
         raise ValueError("output_path is required (unless dry_run=true).")
+    output_path = _resolve_output(output_path)
     _check_new_output(input_path, output_path)
+    _gate_storage(os.path.getsize(input_path))
 
+    # If the form is already filled in, flatten it before signing: the
+    # values are baked into the page so nobody can edit them under the
+    # signature afterwards. The result text says so when it happens.
+    filled_names = _filled_field_names(reader)
     writer = PdfWriter(clone_from=input_path)
+    flat_note = ""
+    if filled_names and _bake_and_remove_form(writer):
+        flat_note = (f" The filled form field(s) ({', '.join(filled_names)}) "
+                     f"were flattened into the page before signing, so the "
+                     f"values cannot be edited under the signature.")
     for job in jobs:
         overlay = _overlay_page(job["page_w"], job["page_h"], name, signature_image,
                                 job["px"], job["py"], job["w"], job["h"], add_date)
@@ -501,7 +809,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     if placements:
         parts = [f"Signed {len(jobs)} placement(s) in {os.path.basename(input_path)} "
                  f"-> {output_path} (visual signature only — not a certified "
-                 f"digital signature)"]
+                 f"digital signature)" + flat_note]
         for job in jobs:
             parts.append(f'  page {job["page_idx"] + 1}: beside "{job["anchor"]}" '
                          f'(occurrence {job["chosen_no"]} of {len(job["matches"])}) '
@@ -513,23 +821,33 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     if job["anchor"]:
         msg += (f' — placed beside "{job["anchor"]}" (occurrence {job["chosen_no"]} '
                 f'of {len(job["matches"])}) at x={job["px"]:.0f}, y={job["py"]:.0f}')
+    msg += flat_note
     return _with_download(msg, output_path)
 
 
 @mcp.tool()
 def merge_pdfs(input_paths: list[str], output_path: str) -> str:
-    """Combine several PDFs into one file, in the order given."""
+    """Combine several PDFs into one file, in the order given. On the hosted
+    connector, output_path may be a bare filename — it lands in your
+    outputs/ folder."""
+    _gate_rate()
     if len(input_paths) < 2:
         raise ValueError("Give at least two input PDFs to merge.")
+    input_paths = [_resolve(p) for p in input_paths]
+    output_path = _resolve_output(output_path)
     for p in input_paths:
         _check_paths(p, output_path)
+        _gate_file_size(p)
+    _gate_storage(sum(os.path.getsize(p) for p in input_paths))
     writer = PdfWriter()
     total = 0
     for p in input_paths:
         reader = _open_reader(p)
+        _gate_pages(len(reader.pages), "input PDF")
         for page in reader.pages:
             writer.add_page(page)
             total += 1
+    _gate_pages(total, "merged document")
     with open(output_path, "wb") as f:
         writer.write(f)
     return _with_download(
@@ -541,16 +859,24 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
     """Extract pages from a PDF.
 
     pages: ranges like "1-3,5" (1-based). Or set each=True to save every page
-    as its own PDF — then output_path is a directory."""
+    as its own PDF — then output_path is a directory. On the hosted
+    connector, a bare output filename lands in your outputs/ folder."""
+    _gate_rate()
+    input_path = _resolve(input_path)
     if each:
+        output_path = _resolve_output(output_path)
         if not os.path.isfile(input_path):
             raise ValueError(f"Input file not found: {input_path}")
         _within_workdir(input_path)
         _within_workdir(output_path)
     else:
+        output_path = _resolve_output(output_path)
         _check_paths(input_path, output_path)
+    _gate_file_size(input_path)
     reader = _open_reader(input_path)
     total = len(reader.pages)
+    _gate_pages(total)
+    _gate_storage(os.path.getsize(input_path))
     if each:
         base = os.path.splitext(os.path.basename(input_path))[0]
         targets = [os.path.join(output_path, f"{base}-page-{i}.pdf")
@@ -637,17 +963,89 @@ def _checkbox_on_state(reader: PdfReader, field_name: str) -> str:
     return "/Yes"
 
 
+def _remove_form_widgets(writer: PdfWriter) -> None:
+    """Remove every widget annotation and the AcroForm field tree from a
+    writer. Call AFTER the fields' appearances have been baked into the
+    page content (update_page_form_field_values(..., flatten=True)) — the
+    values then stay printed on the page but can no longer be edited."""
+    for page in writer.pages:
+        annots = page.get("/Annots")
+        if annots:
+            keep = [a for a in annots
+                    if a.get_object().get("/Subtype") != "/Widget"]
+            if keep:
+                page[NameObject("/Annots")] = ArrayObject(keep)
+            elif "/Annots" in page:
+                del page[NameObject("/Annots")]
+    root = writer._root_object
+    if "/AcroForm" in root:
+        del root[NameObject("/AcroForm")]
+
+
+def _bake_and_remove_form(writer: PdfWriter) -> bool:
+    """Flatten a writer's existing form: bake every field's CURRENT value
+    into the page content, then strip the widgets and field tree (see
+    _remove_form_widgets). Returns True when the document had fields."""
+    try:
+        fields = writer.get_fields() or {}
+    except Exception:
+        return False
+    if not fields:
+        return False
+    bake = {}
+    for fname, field in fields.items():
+        v = field.get("/V")
+        if isinstance(v, (list, tuple)):
+            bake[fname] = [str(x) for x in v]
+        elif v is None:
+            bake[fname] = ""
+        else:
+            bake[fname] = str(v)
+    for page in writer.pages:
+        if page.get("/Annots"):
+            try:
+                writer.update_page_form_field_values(page, bake, flatten=True)
+            except Exception:
+                pass
+    _remove_form_widgets(writer)
+    return True
+
+
+def _filled_field_names(reader: PdfReader) -> list:
+    """Names of AcroForm fields that currently hold a value (any non-empty
+    value; a checkbox counts when it is not /Off) — signing flattens these
+    so nobody can edit the values under the signature."""
+    try:
+        fields = reader.get_fields() or {}
+    except Exception:
+        return []
+    filled = []
+    for fname, field in fields.items():
+        v = field.get("/V")
+        if v is None or v == "" or str(v) == "/Off":
+            continue
+        if isinstance(v, (list, tuple)) and not any(str(x) for x in v):
+            continue
+        filled.append(fname)
+    return filled
+
+
 @mcp.tool()
 def list_form_fields(pdf_path: str) -> str:
     """List the fillable form fields (standard AcroForm) in a PDF: each
-    field's name, type (text / checkbox / radio button / choice) and current
-    value. Use this before fill_form so field names are exact. A PDF with no
-    AcroForm fields — a flat document or a scan — is reported as such; those
-    cannot be filled by fill_form (sign_pdf can still stamp on them)."""
+    field's name, type (text / checkbox / radio button / choice), whether
+    it is required, and its current value. Use this before fill_form so
+    field names are exact. A PDF with no AcroForm fields — a flat document
+    or a scan — is reported as such; those cannot be filled by fill_form
+    (sign_pdf can still stamp on them)."""
+    _gate_rate()
+    pdf_path = _resolve(pdf_path)
     if not os.path.isfile(pdf_path):
         raise ValueError(f"Input file not found: {pdf_path}")
     _within_workdir(pdf_path)
+    _gate_file_size(pdf_path)
     reader = _open_reader(pdf_path)
+    _gate_pages(len(reader.pages))
     fields = reader.get_fields() or {}
     base = os.path.basename(pdf_path)
     if not fields:
@@ -656,13 +1054,16 @@ def list_form_fields(pdf_path: str) -> str:
                 f"scanned image), so fill_form cannot fill it.")
     lines = [f"{base}: {len(fields)} form field(s)"]
     for fname, field in fields.items():
-        lines.append(f"  {fname}: {_field_type_name(field)}, current value: "
-                     f"{_field_value_str(field.get('/V'))}")
+        required = bool(int(field.get("/Ff", 0) or 0) & 2)  # Required flag bit
+        lines.append(f"  {fname}: {_field_type_name(field)}, "
+                     f"required: {'yes' if required else 'no'}, "
+                     f"current value: {_field_value_str(field.get('/V'))}")
     return "\n".join(lines)
 
 
 @mcp.tool()
-def fill_form(pdf_path: str, fields_json: str, output_path: str = "") -> str:
+def fill_form(pdf_path: str, fields_json: str, output_path: str = "",
+              flatten: bool = False) -> str:
     """Fill a PDF's form fields (standard AcroForm) and write the filled copy.
 
     fields_json: a JSON object mapping field names to values, e.g.
@@ -672,11 +1073,18 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "") -> str:
     string. Run list_form_fields first — an unknown field name is an error
     that lists the real fields, and nothing is written.
 
+    flatten: when true, the filled values are baked into the page and the
+    form fields are removed, so the finished document can no longer be
+    edited as a form. Leave it false (the default) to keep the output
+    fillable.
+
     output_path: where to write the filled PDF. Defaults to the input name
-    with "-filled" added, next to the input. The original is never
+    with "-filled" added, next to the input. On the hosted connector a bare
+    filename lands in your outputs/ folder. The original is never
     overwritten, and an existing output file is never overwritten either."""
     import json as _json
 
+    _gate_rate()
     try:
         values = _json.loads(fields_json)
     except Exception:
@@ -685,10 +1093,13 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "") -> str:
     if not isinstance(values, dict) or not values:
         raise ValueError("fields_json must be a non-empty JSON object of "
                          "field name -> value.")
+    pdf_path = _resolve(pdf_path)
     if not os.path.isfile(pdf_path):
         raise ValueError(f"Input file not found: {pdf_path}")
     _within_workdir(pdf_path)
+    _gate_file_size(pdf_path)
     reader = _open_reader(pdf_path)
+    _gate_pages(len(reader.pages))
     fields = reader.get_fields() or {}
     if not fields:
         raise ValueError(f"{os.path.basename(pdf_path)} has no fillable form "
@@ -701,7 +1112,10 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "") -> str:
     if not output_path:
         root, ext = os.path.splitext(pdf_path)
         output_path = root + "-filled" + (ext or ".pdf")
+    else:
+        output_path = _resolve_output(output_path)
     _check_new_output(pdf_path, output_path)
+    _gate_storage(os.path.getsize(pdf_path))
 
     converted = {}
     for key, val in values.items():
@@ -716,13 +1130,20 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "") -> str:
     writer = PdfWriter(clone_from=pdf_path)
     for page in writer.pages:
         writer.update_page_form_field_values(page, converted)
-    writer.set_need_appearances_writer(True)
+    if flatten:
+        # Bake EVERY field's value (the ones just set plus any that were
+        # already filled) into the pages, then strip the form entirely.
+        _bake_and_remove_form(writer)
+    else:
+        writer.set_need_appearances_writer(True)
     with open(output_path, "wb") as f:
         writer.write(f)
     summary = ", ".join(f"{k} = {values[k]!r}" for k in values)
+    flat_note = (" The values were flattened into the page — the fields are "
+                 "no longer editable.") if flatten else ""
     return _with_download(
         f"Filled {len(converted)} field(s) in {os.path.basename(pdf_path)} "
-        f"-> {output_path} ({summary})", output_path)
+        f"-> {output_path} ({summary}){flat_note}", output_path)
 
 
 def main():
