@@ -1,7 +1,7 @@
 name: Publish MCP server
 
 # Publishes automatically when a v* tag is pushed (the tag IS the version:
-# v1.2.1 -> registry + image version 1.2.1). Manual dispatch stays available
+# v1.2.2 -> registry + image version 1.2.2). Manual dispatch stays available
 # and falls back to the version recorded in server.json.
 on:
   workflow_dispatch:
