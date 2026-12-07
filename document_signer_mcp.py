@@ -26,6 +26,7 @@ Requires: pip install -r requirements.txt
 import argparse
 import contextvars
 import datetime
+import hashlib
 import io
 import json
 import math
@@ -36,7 +37,7 @@ import threading
 import time
 import uuid
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import Icon
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, NameObject
@@ -278,6 +279,12 @@ def _char_width(ch: str, font_dict, font_size: float) -> float:
     return font_size * 0.5
 
 
+# Characters that make up a fill-in line on a form ("Signature: ______",
+# "Date: . . . .") — a signature is meant to sit ON the line, so these
+# never count as the "next text element" that bounds a signature's width.
+_FILL_CHARS = "_.-–—·…"
+
+
 def _find_anchor_matches(page, anchor: str):
     """Locate every occurrence of `anchor` text on a PDF page using pypdf
     text extraction with positions. Returns a list of matches in reading
@@ -348,6 +355,20 @@ def _find_anchor_matches(page, anchor: str):
             first = norm[idx][1]
             last = norm[idx + len(needle) - 1][1]
             fs = chars[first][3] or 10.0
+            # The next real text element on this line after the match:
+            # fill-in lines (underscores, dots, dashes) and spaces don't
+            # count — a signature is meant to sit ON the line. Anything
+            # else (a "Date:" label, a name, punctuation) bounds how wide
+            # a signature beside this anchor may grow (round 5).
+            next_x = None
+            for j in range(last + 1, len(chars)):
+                cj = chars[j][0]
+                if cj.isspace() or cj in _FILL_CHARS:
+                    continue
+                if cj == ":" and j == last + 1:
+                    continue  # the label's own colon, e.g. anchor "Signature"
+                next_x = chars[j][1]
+                break
             matches.append({
                 "end_x": chars[last][2],
                 "baseline_y": line[0]["y"],
@@ -356,6 +377,7 @@ def _find_anchor_matches(page, anchor: str):
                 # baseline minus a quarter-em descender, plus one em up).
                 "start_x": chars[first][1],
                 "font_size": fs,
+                "next_x": next_x,
                 "bbox": (chars[first][1], line[0]["y"] - 0.25 * fs,
                          chars[last][2], line[0]["y"] + fs),
             })
@@ -468,6 +490,65 @@ def pdf_info(input_path: str) -> str:
     return "\n".join(lines)
 
 
+# Labels find_signature_spots looks for — the places documents conventionally
+# ask for a signature, initials, a date or a printed name.
+_SPOT_LABELS = ("Signature", "Sign here", "Sign:", "Initials", "Date:", "Name:")
+
+
+@mcp.tool()
+def find_signature_spots(input_path: str) -> str:
+    """Scan a PDF for candidate signing spots and list them, grouped by page.
+
+    Looks for the labels documents conventionally use — "Signature",
+    "Sign here", "Sign:", "Initials", "Date:", "Name:" — using the same
+    forgiving matching as sign_pdf's anchors (case-insensitive,
+    whitespace-normalised). Each spot is reported with its page number and
+    bounding box (PDF points, origin bottom-left), so a following sign_pdf
+    call can use the label as its anchor. Read-only: nothing is written.
+    A PDF with no text layer (a scan) has no findable spots and is reported
+    as such."""
+    _gate_rate()
+    input_path = _resolve(input_path)
+    if not os.path.isfile(input_path):
+        raise ValueError(f"Input file not found: {input_path}")
+    _within_workdir(input_path)
+    _gate_file_size(input_path)
+    reader = _open_reader(input_path)
+    _gate_pages(len(reader.pages))
+    base = os.path.basename(input_path)
+    lines = []
+    total = 0
+    pages_with = 0
+    for i, page in enumerate(reader.pages, 1):
+        spots = []
+        for label in _SPOT_LABELS:
+            for m in _find_anchor_matches(page, label):
+                spots.append((m, label))
+        if not spots:
+            continue
+        pages_with += 1
+        # Reading order: top line first (higher bbox top first), then left
+        # to right within a line.
+        spots.sort(key=lambda s: (-s[0]["bbox"][3], s[0]["bbox"][0]))
+        lines.append(f"Page {i} ({float(page.mediabox.width):.0f} x "
+                     f"{float(page.mediabox.height):.0f} pts):")
+        for m, label in spots:
+            bx = m["bbox"]
+            lines.append(f'  "{label}" — bbox=({bx[0]:.0f}, {bx[1]:.0f}, '
+                         f'{bx[2]:.0f}, {bx[3]:.0f}) — line: "{m["line"][:80]}"')
+            total += 1
+    if not total:
+        return (f"{base}: no candidate signing spots found — none of the "
+                f"labels {', '.join(repr(l) for l in _SPOT_LABELS)} appear in "
+                f"the document's text layer. The PDF may be a scan (no text "
+                f"layer), or its labels are worded differently; sign_pdf can "
+                f"still place a signature by position or x/y.")
+    header = (f"{base}: {total} candidate signing spot(s) on {pages_with} "
+              f"page(s). Coordinates: PDF points, origin at the bottom-left. "
+              f"Use a spot's label as sign_pdf's anchor to sign beside it.")
+    return header + "\n" + "\n".join(lines)
+
+
 _TYPED_FONT_NAME = "GreatVibes"
 _FONT_DIR = os.path.dirname(os.path.abspath(__file__))
 _TYPED_FONT_PATHS = (
@@ -505,47 +586,204 @@ def _typed_font_size() -> int:
     return 36 if _typed_font() == _TYPED_FONT_NAME else 28
 
 
-def _sig_geometry(name: str, signature_image: str, width: float, anchor_mode: bool):
-    """(w, h) in points of the signature stamp. Anchor mode caps the width
-    at 180 pts and sizes a typed name to its rendered text; corner mode
-    honours `width` (widening for a long typed name if needed)."""
-    from reportlab.pdfbase import pdfmetrics
+# ---------------------------------------------------------------------------
+# Signature geometry (round 5). A typed name is measured in the handwriting
+# font and SHRUNK to fit the space it is given: beside an anchor, the space
+# runs from the anchor's end to the next real text element on the line (a
+# "Date:" label, say) or to the page edge, whichever is nearer — and never
+# beyond the documented 180 pt anchor cap. (Round 4 measured the name AFTER
+# applying the cap to the requested width, so a long name rendered at full
+# size, was clamped back against the page edge, and silently overprinted
+# the label and whatever followed it.) If a name cannot fit even at
+# MIN_TYPED_FONT_SIZE the tool errors — a signature is never silently
+# allowed to overprint something else.
+# ---------------------------------------------------------------------------
+ANCHOR_WIDTH_CAP = 180.0
+ANCHOR_EDGE_MARGIN = 36.0
+MIN_TYPED_FONT_SIZE = 12.0
 
+
+def _typed_text_width(name: str, font_size: float) -> float:
+    from reportlab.pdfbase import pdfmetrics
+    return pdfmetrics.stringWidth(name, _typed_font(), font_size)
+
+
+def _fit_typed(name: str, avail_text_w: float, where: str):
+    """(font_size, text_width) for a typed name fitted into avail_text_w
+    points of horizontal space, shrinking the handwriting font from its
+    standard size as needed. Raises a clear ValueError when the name
+    cannot fit even at the minimum legible size."""
+    base = float(_typed_font_size())
+    text_w = _typed_text_width(name, base)
+    if text_w <= avail_text_w:
+        return base, text_w
+    if text_w <= 0:
+        return base, text_w
+    size = base * avail_text_w / text_w
+    if size < MIN_TYPED_FONT_SIZE:
+        need = _typed_text_width(name, MIN_TYPED_FONT_SIZE)
+        raise ValueError(
+            f'The name "{name}" does not fit {where}: even at the smallest '
+            f"legible size ({MIN_TYPED_FONT_SIZE:.0f} pt) it needs "
+            f"{need:.0f} pts, but only {max(avail_text_w, 0.0):.0f} pts are "
+            f"available there. Nothing was signed. Use a shorter name or "
+            f"initials, place the signature somewhere with more room "
+            f"(position or x/y), or use a signature image instead.")
+    return size, _typed_text_width(name, size)
+
+
+def _image_size(signature_image: str, w: float):
+    """(w, h) for a signature image scaled to width w, aspect preserved."""
+    from PIL import Image
+    if not os.path.isfile(signature_image):
+        raise ValueError(f"Signature image not found: {signature_image}")
+    with Image.open(signature_image) as im:
+        iw, ih = im.size
+    return float(w), float(w) * ih / iw
+
+
+def _sig_geometry(name: str, signature_image: str, width: float, anchor_mode: bool):
+    """(w, h) in points of the signature stamp at the STANDARD font size.
+    Typed placement now goes through _fit_typed so an over-wide name
+    shrinks instead of overflowing; this remains for the image paths and
+    as the dry-run fallback geometry."""
     w = float(width)
     if anchor_mode:
-        w = min(w, 180.0)
+        w = min(w, ANCHOR_WIDTH_CAP)
     if signature_image:
-        from PIL import Image
-        if not os.path.isfile(signature_image):
-            raise ValueError(f"Signature image not found: {signature_image}")
-        with Image.open(signature_image) as im:
-            iw, ih = im.size
-        return w, w * ih / iw
+        return _image_size(signature_image, w)
     font_size = _typed_font_size()
-    text_w = pdfmetrics.stringWidth(name, _typed_font(), font_size)
+    text_w = _typed_text_width(name, font_size)
     w = text_w + 8 if anchor_mode else max(w, text_w + 8)
     return w, font_size * 1.3
 
 
-def _overlay_page(page_w: float, page_h: float, name: str, signature_image: str,
-                  px: float, py: float, w: float, h: float, add_date: bool):
-    """A one-page PDF holding just the signature stamp at (px, py)."""
+def _render_overlay(page_w: float, page_h: float, ops: list):
+    """A one-page PDF holding the given stamp ops, ready to merge onto a
+    page of that size. Ops:
+      {"kind": "sig", "image": path-or-"", "name": str, "px", "py", "w",
+       "h", "font_size"} — a signature stamp (image or typed name)
+      {"kind": "text", "x", "y", "text", "font", "size", "color"} — one
+       line of text (a date, initials), drawn with its baseline at y.
+    The canvas is invariant=1 so identical inputs produce byte-identical
+    overlays — reproducible outputs, which the signing-summary hashes and
+    their tests rely on."""
     from reportlab.pdfgen import canvas
     from reportlab.lib.colors import HexColor
 
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(page_w, page_h))
-    if signature_image:
-        c.drawImage(signature_image, px, py, width=w, height=h, mask="auto",
-                    preserveAspectRatio=True)
-    else:
-        c.setFillColor(HexColor("#14213d"))
-        c.setFont(_typed_font(), _typed_font_size())
-        c.drawString(px + 4, py + 8, name)
-    if add_date:
-        c.setFillColor(HexColor("#333333"))
-        c.setFont("Helvetica", 10)
-        c.drawString(px + 4, py - 14, datetime.date.today().strftime("%d %B %Y"))
+    c = canvas.Canvas(buf, pagesize=(page_w, page_h), invariant=1)
+    for op in ops:
+        if op["kind"] == "sig":
+            if op.get("image"):
+                c.drawImage(op["image"], op["px"], op["py"], width=op["w"],
+                            height=op["h"], mask="auto",
+                            preserveAspectRatio=True)
+            else:
+                c.setFillColor(HexColor("#14213d"))
+                c.setFont(_typed_font(), op["font_size"])
+                c.drawString(op["px"] + 4, op["py"] + 8, op["name"])
+        else:
+            c.setFillColor(HexColor(op.get("color", "#333333")))
+            c.setFont(op.get("font", "Helvetica"), op.get("size", 11))
+            c.drawString(op["x"], op["y"], op["text"])
+    c.save()
+    buf.seek(0)
+    return PdfReader(buf).pages[0]
+
+
+def _tzinfo(tz_name: str):
+    """A zoneinfo tzinfo for an IANA name, with a clear error otherwise."""
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(tz_name or "UTC")
+    except Exception:
+        raise ValueError(
+            f'Unknown timezone "{tz_name}" — use an IANA timezone name '
+            f'like "America/New_York", "Europe/London" or "UTC".')
+
+
+def _date_in_tz(tz_name: str, instant=None) -> datetime.date:
+    """The calendar date in tz_name at `instant` (an aware datetime;
+    default: right now). Split out so the day-boundary conversion is
+    directly testable."""
+    tz = _tzinfo(tz_name)
+    now = instant or datetime.datetime.now(datetime.timezone.utc)
+    return now.astimezone(tz).date()
+
+
+def _preview_png(pdf_path: str, page_idx: int):
+    """PNG bytes rendering one page of a finished PDF — the preview image
+    sign_pdf returns next to its text result — or None when no renderer
+    is available: a missing preview must never fail a signing. Rendered
+    with PyMuPDF at 150 DPI, stepping down until the PNG is under
+    ~1.5 MB."""
+    try:
+        import pymupdf
+    except Exception:
+        try:
+            import fitz as pymupdf  # PyMuPDF < 2 import name
+        except Exception:
+            return None
+    try:
+        doc = pymupdf.open(pdf_path)
+        try:
+            if not 0 <= page_idx < len(doc):
+                return None
+            data = None
+            for dpi in (150, 120, 100, 80):
+                data = doc[page_idx].get_pixmap(dpi=dpi).tobytes("png")
+                if len(data) <= 1_500_000:
+                    break
+            return data
+        finally:
+            doc.close()
+    except Exception:
+        return None
+
+
+def _summary_page(page_w: float, page_h: float, signer_label: str,
+                  timestamp: str, orig_name: str, orig_hash: str,
+                  signed_hash: str):
+    """The signing-summary page appended when add_summary_page=true: who
+    signed, when (with timezone), and SHA-256 hashes of the original file
+    and of the signed file. The signed hash is computed BEFORE this page
+    is added, and the page says so, so it can always be re-verified
+    against the signed document itself."""
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.colors import HexColor
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(page_w, page_h), invariant=1)
+    x = 56.0
+    y = page_h - 72.0
+    c.setFillColor(HexColor("#14213d"))
+    c.setFont("Helvetica-Bold", 17)
+    c.drawString(x, y, "Signing summary")
+    y -= 32
+    c.setFillColor(HexColor("#1c2430"))
+    for label, value in (("Signer:", signer_label),
+                         ("Signed at:", timestamp),
+                         ("Original file:", orig_name)):
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(x, y, label)
+        c.setFont("Helvetica", 11)
+        c.drawString(x + 92, y, value)
+        y -= 19
+    y -= 8
+    for label, digest in (
+            ("SHA-256 of the original file:", orig_hash),
+            ("SHA-256 of the signed file, computed before this summary "
+             "page was added:", signed_hash)):
+        c.setFont("Helvetica", 11)
+        c.drawString(x, y, label)
+        y -= 15
+        c.setFont("Courier", 9.5)
+        c.drawString(x, y, digest)
+        y -= 26
+    c.setFont("Helvetica-Oblique", 11)
+    c.drawString(x, y, "This is a visual signature placement record, not a "
+                       "certified digital signature.")
     c.save()
     buf.seek(0)
     return PdfReader(buf).pages[0]
@@ -556,7 +794,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
              page: str = "last", position: str = "bottom-right", width: float = 180,
              add_date: bool = False, x: float = -1, y: float = -1, anchor: str = "",
              anchor_index: int = 0, offset_x: float = 0, offset_y: float = 0,
-             dry_run: bool = False, placements: str = "") -> str:
+             dry_run: bool = False, placements: str = "",
+             date_anchor: str = "", date_anchor_index: int = 0, tz: str = "UTC",
+             initials: str = "", initials_all_pages: bool = True,
+             add_summary_page: bool = False) -> list:
     """Place a signature on a PDF and write the signed copy to output_path.
 
     IMPORTANT — before calling this tool you must have confirmed with the user:
@@ -574,8 +815,12 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 text as printed on the page, e.g. anchor="Signature:" —
                 the signature is placed immediately to the right of that text,
                 on the same line, sized to fit beside it (width capped at
-                180 pts). Matching is forgiving: case-insensitive and
-                whitespace-normalised, so "signature :" finds "Signature:".
+                180 pts). A typed name is SHRUNK to fit the space beside the
+                label — it stops before the next label or text on the line
+                (a "Date:" field, say) and before the page edge; if it cannot
+                fit at a legible size the tool errors instead of letting it
+                overprint anything. Matching is forgiving: case-insensitive
+                and whitespace-normalised, so "signature :" finds "Signature:".
                 If the anchor text is not found on the chosen page
                 the tool errors and signs nothing, so a signature is never
                 silently misplaced. When anchor is given it wins over
@@ -592,6 +837,28 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
       x, y:     explicit position in points from the bottom-left corner;
                 leave at -1 to use `position`
       add_date: also stamp today's date under the signature
+      date_anchor: label text for the DATE, e.g. "Date:" — when given, the
+                date is stamped beside that label (on the signing page)
+                instead of under the signature, and add_date is implied.
+                Same forgiving matching and refuse-to-guess rules as
+                `anchor`; date_anchor_index (1-based) picks between
+                multiple matches. The date is also fitted: if it would run
+                into the next text or the page edge, the tool errors.
+      tz:       IANA timezone name used to compute the stamped date (and
+                the summary-page timestamp), e.g. "America/New_York".
+                Default "UTC". The result text states the date used and
+                the timezone.
+      initials: optional initials (e.g. "ZL"), stamped in the handwriting
+                font at the bottom-right of pages — see initials_all_pages.
+      initials_all_pages: when true (the default), initials go on every
+                page EXCEPT the last — the common "initial each page, sign
+                the last" pattern (a 1-page PDF gets them on its only
+                page). When false, initials go on the first page only.
+      add_summary_page: append a final "Signing summary" page recording
+                the signer, the timestamp (with timezone) and the SHA-256
+                hashes of the original and signed files. The signed hash
+                is computed before the summary page is added, and the page
+                says so.
       dry_run:  when true, write NOTHING — return a report of where the
                 signature would go (anchor matches with page, coordinates,
                 occurrence count and page size) so placement can be checked
@@ -611,6 +878,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     If the PDF's form fields are already filled in, they are flattened into
     the page before signing (the values become un-editable) and the result
     text says so. Empty, unfilled fields are left fillable.
+
+    Alongside the result text, the tool returns a PNG preview image of the
+    first signed page (when a page renderer is available) so the placement
+    can be eyeballed before the file is used.
 
     This places a visual signature, like signing a printed page. It is NOT a
     certified digital signature and provides no identity verification or audit
@@ -634,6 +905,16 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     reader = _open_reader(input_path)
     n = len(reader.pages)
     _gate_pages(n)
+
+    # ---- Date preparation: the stamped date is computed in `tz` (an IANA
+    # name; default UTC) — never silently in the server's own timezone.
+    # The timezone is validated up front so a bad name fails before any
+    # placement work happens. ----
+    want_date = bool(add_date or date_anchor)
+    date_str = ""
+    if want_date or add_summary_page:
+        _tzinfo(tz)  # raises a clear error for an unknown timezone name
+        date_str = _date_in_tz(tz).strftime("%d %B %Y")
 
     # ---- Build the job list: one job per signature to place ----
     jobs = []
@@ -672,14 +953,31 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     for job in jobs:
         pg = reader.pages[job["page_idx"]]
         raw_w, raw_h = float(pg.mediabox.width), float(pg.mediabox.height)
+        job["font_size"] = None  # typed stamps record the fitted font size
+        job["fit_error"] = ""    # dry_run reports a fit failure, never hides it
         if job["corner"]:
             page_w, page_h = raw_w, raw_h
             if pg.rotation % 180 == 90:
                 # A 90/270-degree rotated page displays with width and height
                 # swapped; place against the displayed size.
                 page_w, page_h = page_h, page_w
-            w, h = _sig_geometry(name, signature_image, width, False)
             margin = 48
+            if signature_image:
+                w, h = _sig_geometry(name, signature_image, width, False)
+            else:
+                # Fit the name between the margins: shrink the font rather
+                # than letting a long name run off the page (round 5).
+                try:
+                    fs, text_w = _fit_typed(name, page_w - 2 * margin - 8,
+                                            "on the page")
+                    job["font_size"] = fs
+                    w = max(text_w + 8, min(float(width), page_w - 2 * margin))
+                    h = fs * 1.3
+                except ValueError as exc:
+                    if not dry_run:
+                        raise
+                    job["fit_error"] = str(exc)
+                    w, h = _sig_geometry(name, signature_image, width, False)
             positions = {
                 "bottom-right": (page_w - margin - w, margin),
                 "bottom-left": (margin, margin),
@@ -722,19 +1020,59 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     f'{job["page_idx"] + 1}.')
             chosen = matches[(job["anchor_index"] or 1) - 1]
             job["chosen_no"] = (job["anchor_index"] or 1)
-            w, h = _sig_geometry(name, signature_image, width, True)
+            # How far the stamp may extend: from just right of the label to
+            # the next real text element on the line (never overprint it),
+            # or to the page edge — and never past the 180 pt anchor cap.
+            gap = 6 if signature_image else 2
+            px = chosen["end_x"] + gap
+            limit_x = page_w - ANCHOR_EDGE_MARGIN
+            if chosen.get("next_x") is not None:
+                limit_x = min(limit_x, chosen["next_x"] - 6)
+            avail_box = min(limit_x - px, ANCHOR_WIDTH_CAP)
             if signature_image:
+                if avail_box < 24:
+                    raise ValueError(
+                        f'There is no room for a signature beside '
+                        f'"{job["anchor"]}" on page {job["page_idx"] + 1} — '
+                        f"only {max(avail_box, 0.0):.0f} pts before the next "
+                        f"text or the page edge. Nothing was signed. Place it "
+                        f"by position or x/y instead.")
+                w, h = _image_size(signature_image,
+                                   min(float(width), avail_box))
                 # Ink sits on the anchor's line: just right of the label, with
                 # the image's lower portion crossing the baseline like real ink.
-                px = chosen["end_x"] + 6
                 py = chosen["baseline_y"] - h * 0.18
             else:
-                px = chosen["end_x"] + 2
+                try:
+                    fs, text_w = _fit_typed(
+                        name, avail_box - 8,
+                        f'beside "{job["anchor"]}" on page {job["page_idx"] + 1}')
+                    job["font_size"] = fs
+                    w, h = text_w + 8, fs * 1.3
+                except ValueError as exc:
+                    if not dry_run:
+                        raise
+                    job["fit_error"] = str(exc)
+                    w, h = _sig_geometry(name, signature_image, width, True)
                 py = chosen["baseline_y"] - 8  # drawString baseline (py + 8) = anchor baseline
             px += job["offset_x"]
             py += job["offset_y"]
         if x >= 0:
             px = float(x)
+            if not signature_image and job["font_size"] is not None:
+                # An explicit x re-opens the fit question against the page
+                # edge from that x — shrink again rather than overflow.
+                avail_text = page_w - px - 16
+                if _typed_text_width(name, job["font_size"]) > avail_text:
+                    try:
+                        fs, text_w = _fit_typed(name, avail_text,
+                                                "at the requested x position")
+                        job["font_size"] = fs
+                        w, h = text_w + 8, fs * 1.3
+                    except ValueError as exc:
+                        if not dry_run:
+                            raise
+                        job["fit_error"] = str(exc)
         if y >= 0:
             py = float(y)
         # Keep the signature fully on the page, whatever was requested.
@@ -743,6 +1081,96 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         px = min(max(px, 0.0), page_w - w)
         py = min(max(py, 0.0), page_h - h)
         job.update(px=px, py=py, w=w, h=h, page_w=page_w, page_h=page_h)
+
+    # ---- Resolve the date stamp (round 5). With date_anchor, the date goes
+    # beside that label on the primary signing page, under the same
+    # matching / refuse-to-guess / never-overprint rules as the signature.
+    # Without it, add_date keeps the original behaviour: the date under
+    # each signature. ----
+    date_ops = []
+    date_note = ""
+    if want_date:
+        from reportlab.pdfbase import pdfmetrics as _pm
+        if date_anchor:
+            primary = jobs[0]
+            pidx = primary["page_idx"]
+            pg = reader.pages[pidx]
+            pw = float(pg.mediabox.width)
+            dmatches = _find_anchor_matches(pg, date_anchor)
+            if not dmatches:
+                raise ValueError(
+                    f'Date label "{date_anchor}" was not found on page '
+                    f"{pidx + 1} — nothing was signed. Check the exact "
+                    f"wording on the page, or leave date_anchor empty to "
+                    f"stamp the date under the signature.")
+            if len(dmatches) > 1 and not date_anchor_index:
+                raise ValueError(
+                    f'Date label "{date_anchor}" matches {len(dmatches)} '
+                    f"times on page {pidx + 1} — refusing to guess where "
+                    f"the date goes. Re-run with date_anchor_index "
+                    f"(1-{len(dmatches)}) to choose one.")
+            if date_anchor_index and not 1 <= date_anchor_index <= len(dmatches):
+                raise ValueError(
+                    f"date_anchor_index={date_anchor_index} is out of range — "
+                    f'"{date_anchor}" matches {len(dmatches)} time(s) on '
+                    f"page {pidx + 1}.")
+            dchosen = dmatches[(date_anchor_index or 1) - 1]
+            dx = dchosen["end_x"] + 6
+            dw = _pm.stringWidth(date_str, "Helvetica", 11)
+            dlimit = pw - 12
+            if dchosen.get("next_x") is not None:
+                dlimit = min(dlimit, dchosen["next_x"] - 4)
+            if dx + dw > dlimit:
+                raise ValueError(
+                    f'The date "{date_str}" does not fit beside '
+                    f'"{date_anchor}" on page {pidx + 1} — it would run '
+                    f"into the next text or the page edge. Nothing was "
+                    f"signed. Leave date_anchor empty to stamp the date "
+                    f"under the signature instead.")
+            date_ops.append({"kind": "text", "x": dx,
+                             "y": dchosen["baseline_y"], "text": date_str,
+                             "font": "Helvetica", "size": 11,
+                             "color": "#333333", "page": pidx})
+            date_note = (f'Date stamped beside "{date_anchor}" on page '
+                         f"{pidx + 1}: {date_str} (timezone {tz}).")
+        else:
+            for job in jobs:
+                date_ops.append({"kind": "text", "x": job["px"] + 4,
+                                 "y": max(2.0, job["py"] - 14),
+                                 "text": date_str, "font": "Helvetica",
+                                 "size": 10, "color": "#333333",
+                                 "page": job["page_idx"]})
+            date_note = (f"Date stamped under the signature: {date_str} "
+                         f"(timezone {tz}).")
+
+    # ---- Resolve the initials stamps (round 5): bottom-right of every
+    # page except the last — or of the only page of a 1-page PDF, or of
+    # the first page only when initials_all_pages is false. ----
+    initials_ops = []
+    initials_note = ""
+    if initials:
+        if n == 1 or not initials_all_pages:
+            initials_pages = [0]
+        else:
+            initials_pages = list(range(n - 1))
+        init_size = 20.0
+        init_w = _typed_text_width(initials, init_size)
+        for pidx in initials_pages:
+            pw = float(reader.pages[pidx].mediabox.width)
+            if init_w > pw - 72:
+                raise ValueError(
+                    f'Initials "{initials}" are too wide to stamp on page '
+                    f"{pidx + 1} ({pw:.0f} pts wide). Nothing was signed. "
+                    f"Use shorter initials.")
+            initials_ops.append({"kind": "text", "x": pw - 36 - init_w,
+                                 "y": 40.0, "text": initials,
+                                 "font": _typed_font(), "size": init_size,
+                                 "color": "#14213d", "page": pidx})
+        initials_note = (
+            f'Initials "{initials}" stamped at the bottom-right of '
+            f"page(s) {', '.join(str(p + 1) for p in initials_pages)}"
+            + (" (every page except the last)." if n > 1 and initials_all_pages
+               else "."))
 
     if dry_run:
         src_desc = (f"signature image {os.path.basename(signature_image)}"
@@ -759,7 +1187,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             if job["corner"]:
                 lines.append(f"  corner placement ({position}) -> signature origin "
                              f"x={job['px']:.0f}, y={job['py']:.0f}, size "
-                             f"{job['w']:.0f} x {job['h']:.0f} pts")
+                             f"{job['w']:.0f} x {job['h']:.0f} pts"
+                             + (f", typed font {job['font_size']:.0f} pt"
+                                if job["font_size"] else ""))
             else:
                 matches = job["matches"]
                 lines.append(f'  anchor "{job["anchor"]}": {len(matches)} match(es) in total')
@@ -780,7 +1210,22 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     lines.append(f"  chosen #{job['chosen_no']} -> signature origin "
                                  f"x={job['px']:.0f}, y={job['py']:.0f}, size "
                                  f"{job['w']:.0f} x {job['h']:.0f} pts (offsets "
-                                 f"{job['offset_x']:+.0f}/{job['offset_y']:+.0f} applied)")
+                                 f"{job['offset_x']:+.0f}/{job['offset_y']:+.0f} applied)"
+                                 + (f", typed font {job['font_size']:.0f} pt"
+                                    if job["font_size"] else ""))
+            if job["fit_error"]:
+                lines.append(f"  WOULD FAIL: {job['fit_error']}")
+        if date_ops:
+            dop = date_ops[0]
+            where = (f'beside "{date_anchor}"' if date_anchor
+                     else "under the signature")
+            lines.append(f"Date: \"{date_str}\" (timezone {tz}) would be "
+                         f"stamped {where} on page {dop['page'] + 1} at "
+                         f"x={dop['x']:.0f}, y={dop['y']:.0f}.")
+        if initials_ops:
+            lines.append(f"Initials: \"{initials}\" would be stamped at the "
+                         f"bottom-right of page(s) "
+                         f"{', '.join(str(op['page'] + 1) for op in initials_ops)}.")
         return "\n".join(lines)
 
     if not output_path:
@@ -799,10 +1244,56 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         flat_note = (f" The filled form field(s) ({', '.join(filled_names)}) "
                      f"were flattened into the page before signing, so the "
                      f"values cannot be edited under the signature.")
+
+    # One overlay per touched page, holding that page's signature stamp(s),
+    # date stamp and initials. Overlay size: the signing job's page size
+    # when the page carries a signature (anchor jobs use the raw mediabox;
+    # corner jobs may use the rotation-adjusted size), else the raw size.
+    overlays: dict = {}
+    overlay_size: dict = {}
+
+    def _add_op(page_idx: int, op: dict) -> None:
+        overlays.setdefault(page_idx, []).append(op)
+
     for job in jobs:
-        overlay = _overlay_page(job["page_w"], job["page_h"], name, signature_image,
-                                job["px"], job["py"], job["w"], job["h"], add_date)
-        writer.pages[job["page_idx"]].merge_page(overlay)
+        _add_op(job["page_idx"],
+                {"kind": "sig", "image": signature_image, "name": name,
+                 "px": job["px"], "py": job["py"], "w": job["w"],
+                 "h": job["h"],
+                 "font_size": job["font_size"] or float(_typed_font_size())})
+        overlay_size[job["page_idx"]] = (job["page_w"], job["page_h"])
+    for op in date_ops:
+        _add_op(op["page"], op)
+    for op in initials_ops:
+        _add_op(op["page"], op)
+    for pidx, ops in overlays.items():
+        pg = writer.pages[pidx]
+        pw, ph = overlay_size.get(
+            pidx, (float(pg.mediabox.width), float(pg.mediabox.height)))
+        pg.merge_page(_render_overlay(pw, ph, ops))
+
+    summary_note = ""
+    if add_summary_page:
+        # Serialize the signed document first: its hash goes ON the summary
+        # page, so the hash is necessarily computed before that page is
+        # added — and the page says exactly that.
+        signed_buf = io.BytesIO()
+        writer.write(signed_buf)
+        with open(input_path, "rb") as f:
+            orig_hash = hashlib.sha256(f.read()).hexdigest()
+        signed_hash = hashlib.sha256(signed_buf.getvalue()).hexdigest()
+        timestamp = (datetime.datetime.now(_tzinfo(tz)).strftime(
+            "%d %B %Y, %H:%M:%S %Z") + f" ({tz})")
+        signer_label = (name if name else
+                        f"signature image ({os.path.basename(signature_image)})")
+        last = writer.pages[len(writer.pages) - 1]
+        writer.add_page(_summary_page(
+            float(last.mediabox.width), float(last.mediabox.height),
+            signer_label, timestamp, os.path.basename(input_path),
+            orig_hash, signed_hash))
+        summary_note = (" A signing-summary page was appended (signer, "
+                        "timestamp, and SHA-256 hashes of the original and "
+                        "signed files).")
     with open(output_path, "wb") as f:
         writer.write(f)
 
@@ -814,15 +1305,27 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             parts.append(f'  page {job["page_idx"] + 1}: beside "{job["anchor"]}" '
                          f'(occurrence {job["chosen_no"]} of {len(job["matches"])}) '
                          f'at x={job["px"]:.0f}, y={job["py"]:.0f}')
-        return _with_download("\n".join(parts), output_path)
-    job = jobs[0]
-    msg = (f"Signed page {job['page_idx'] + 1} of {n} -> {output_path} "
-           f"(visual signature only — not a certified digital signature)")
-    if job["anchor"]:
-        msg += (f' — placed beside "{job["anchor"]}" (occurrence {job["chosen_no"]} '
-                f'of {len(job["matches"])}) at x={job["px"]:.0f}, y={job["py"]:.0f}')
-    msg += flat_note
-    return _with_download(msg, output_path)
+        msg = "\n".join(parts)
+    else:
+        job = jobs[0]
+        msg = (f"Signed page {job['page_idx'] + 1} of {n} -> {output_path} "
+               f"(visual signature only — not a certified digital signature)")
+        if job["anchor"]:
+            msg += (f' — placed beside "{job["anchor"]}" (occurrence {job["chosen_no"]} '
+                    f'of {len(job["matches"])}) at x={job["px"]:.0f}, y={job["py"]:.0f}.')
+        msg += flat_note
+    if date_note:
+        msg += " " + date_note
+    if initials_note:
+        msg += " " + initials_note
+    msg += summary_note
+    result_text = _with_download(msg, output_path)
+    # Preview image of the first signed page, alongside the text — skipped
+    # silently when no renderer is available (see _preview_png).
+    png = _preview_png(output_path, jobs[0]["page_idx"])
+    if png:
+        return [result_text, Image(data=png, format="png")]
+    return result_text
 
 
 @mcp.tool()
