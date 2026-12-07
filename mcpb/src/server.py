@@ -712,6 +712,18 @@ def _date_in_tz(tz_name: str, instant=None) -> datetime.date:
     return now.astimezone(tz).date()
 
 
+def _resolve_tz(tz_param: str) -> str:
+    """The timezone a stamp actually uses, resolved in order: the
+    caller's explicit `tz` parameter, then the server-configured
+    DS_DEFAULT_TZ environment variable, then UTC. Pure string
+    resolution — the winner is validated by _tzinfo when a stamp is
+    actually computed, so an unused bad value never fails a call that
+    stamps no date."""
+    return ((tz_param or "").strip()
+            or os.environ.get("DS_DEFAULT_TZ", "").strip()
+            or "UTC")
+
+
 def _preview_png(pdf_path: str, page_idx: int):
     """PNG bytes rendering one page of a finished PDF — the preview image
     sign_pdf returns next to its text result — or None when no renderer
@@ -795,7 +807,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
              add_date: bool = False, x: float = -1, y: float = -1, anchor: str = "",
              anchor_index: int = 0, offset_x: float = 0, offset_y: float = 0,
              dry_run: bool = False, placements: str = "",
-             date_anchor: str = "", date_anchor_index: int = 0, tz: str = "UTC",
+             date_anchor: str = "", date_anchor_index: int = 0, tz: str = "",
              initials: str = "", initials_all_pages: bool = True,
              add_summary_page: bool = False) -> list:
     """Place a signature on a PDF and write the signed copy to output_path.
@@ -836,18 +848,29 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
       width:    signature width in PDF points (default 180)
       x, y:     explicit position in points from the bottom-left corner;
                 leave at -1 to use `position`
-      add_date: also stamp today's date under the signature
-      date_anchor: label text for the DATE, e.g. "Date:" — when given, the
+      add_date: also stamp today's date. Placement is automatic: when
+                the signing page has a "Date:" label that can be chosen
+                unambiguously (one on the signature's own line wins),
+                the date is stamped beside it; when no label can be
+                chosen — none on the page, several ambiguous ones, or
+                one the date would not fit beside — the date goes under
+                the signature instead and the result text says why.
+                Explicit x/y placement or `placements` mode keeps the
+                date under the signature.
+      date_anchor: label text for the DATE, e.g. "Date:" — the explicit
+                form of the automatic placement above. When given, the
                 date is stamped beside that label (on the signing page)
                 instead of under the signature, and add_date is implied.
                 Same forgiving matching and refuse-to-guess rules as
                 `anchor`; date_anchor_index (1-based) picks between
                 multiple matches. The date is also fitted: if it would run
                 into the next text or the page edge, the tool errors.
-      tz:       IANA timezone name used to compute the stamped date (and
-                the summary-page timestamp), e.g. "America/New_York".
-                Default "UTC". The result text states the date used and
-                the timezone.
+      tz:       the signer's timezone, e.g. "America/New_York" — pass
+                it whenever you know where the signer is. An IANA
+                timezone name used to compute the stamped date (and the
+                summary-page timestamp). Defaults to the server default
+                (the DS_DEFAULT_TZ environment variable) or UTC. The
+                result text states the date used and the timezone.
       initials: optional initials (e.g. "ZL"), stamped in the handwriting
                 font at the bottom-right of pages — see initials_all_pages.
       initials_all_pages: when true (the default), initials go on every
@@ -891,6 +914,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     import json as _json
 
     _gate_rate()
+    # The timezone every stamp in this call uses: the caller's `tz`,
+    # else the server-configured DS_DEFAULT_TZ, else UTC.
+    tz = _resolve_tz(tz)
     if bool(name) == bool(signature_image):
         raise ValueError("Give exactly one of `name` or `signature_image`.")
     input_path = _resolve(input_path)
@@ -906,10 +932,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     n = len(reader.pages)
     _gate_pages(n)
 
-    # ---- Date preparation: the stamped date is computed in `tz` (an IANA
-    # name; default UTC) — never silently in the server's own timezone.
-    # The timezone is validated up front so a bad name fails before any
-    # placement work happens. ----
+    # ---- Date preparation: the stamped date is computed in `tz` (already
+    # resolved above: parameter → DS_DEFAULT_TZ → UTC) — never silently
+    # in the server's own timezone. The timezone is validated up front
+    # so a bad name fails before any placement work happens. ----
     want_date = bool(add_date or date_anchor)
     date_str = ""
     if want_date or add_summary_page:
@@ -1082,20 +1108,44 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         py = min(max(py, 0.0), page_h - h)
         job.update(px=px, py=py, w=w, h=h, page_w=page_w, page_h=page_h)
 
-    # ---- Resolve the date stamp (round 5). With date_anchor, the date goes
-    # beside that label on the primary signing page, under the same
-    # matching / refuse-to-guess / never-overprint rules as the signature.
-    # Without it, add_date keeps the original behaviour: the date under
-    # each signature. ----
+    # ---- Resolve the date stamp (rounds 5 + 5b). With date_anchor, the
+    # date goes beside that label on the primary signing page, under the
+    # same matching / refuse-to-guess / never-overprint rules as the
+    # signature, and a bad label or a bad fit is an error. Without
+    # date_anchor, add_date first tries the same placement
+    # AUTOMATICALLY against a "Date:" label on the signing page (single
+    # signature, no placements, no explicit x/y): a label on the
+    # signature's own line/row wins, a single label on the page is used,
+    # and anything ambiguous — or a label the date would not fit
+    # beside — falls back to the date under the signature, with the
+    # reason stated in the result text. ----
     date_ops = []
     date_note = ""
+    date_where = "under the signature"  # dry-run wording
     if want_date:
         from reportlab.pdfbase import pdfmetrics as _pm
+
+        def _beside_op(pidx, match):
+            """A date op placing the date beside `match`, or None when
+            the date would run into the next text element on the line
+            or the page edge."""
+            dx = match["end_x"] + 6
+            dw = _pm.stringWidth(date_str, "Helvetica", 11)
+            dlimit = float(reader.pages[pidx].mediabox.width) - 12
+            if match.get("next_x") is not None:
+                dlimit = min(dlimit, match["next_x"] - 4)
+            if dx + dw > dlimit:
+                return None
+            return {"kind": "text", "x": dx, "y": match["baseline_y"],
+                    "text": date_str, "font": "Helvetica", "size": 11,
+                    "color": "#333333", "page": pidx}
+
+        placed = False
+        auto_skip = ""  # why automatic placement was not used, if it wasn't
         if date_anchor:
             primary = jobs[0]
             pidx = primary["page_idx"]
             pg = reader.pages[pidx]
-            pw = float(pg.mediabox.width)
             dmatches = _find_anchor_matches(pg, date_anchor)
             if not dmatches:
                 raise ValueError(
@@ -1115,25 +1165,56 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     f'"{date_anchor}" matches {len(dmatches)} time(s) on '
                     f"page {pidx + 1}.")
             dchosen = dmatches[(date_anchor_index or 1) - 1]
-            dx = dchosen["end_x"] + 6
-            dw = _pm.stringWidth(date_str, "Helvetica", 11)
-            dlimit = pw - 12
-            if dchosen.get("next_x") is not None:
-                dlimit = min(dlimit, dchosen["next_x"] - 4)
-            if dx + dw > dlimit:
+            dop = _beside_op(pidx, dchosen)
+            if dop is None:
                 raise ValueError(
                     f'The date "{date_str}" does not fit beside '
                     f'"{date_anchor}" on page {pidx + 1} — it would run '
                     f"into the next text or the page edge. Nothing was "
                     f"signed. Leave date_anchor empty to stamp the date "
                     f"under the signature instead.")
-            date_ops.append({"kind": "text", "x": dx,
-                             "y": dchosen["baseline_y"], "text": date_str,
-                             "font": "Helvetica", "size": 11,
-                             "color": "#333333", "page": pidx})
+            date_ops.append(dop)
             date_note = (f'Date stamped beside "{date_anchor}" on page '
                          f"{pidx + 1}: {date_str} (timezone {tz}).")
-        else:
+            date_where = f'beside "{date_anchor}"'
+            placed = True
+        elif not placements and len(jobs) == 1 and x < 0 and y < 0:
+            # Automatic "Date:" placement (round 5b).
+            job = jobs[0]
+            pidx = job["page_idx"]
+            dmatches = _find_anchor_matches(reader.pages[pidx], "Date:")
+            dchosen = None
+            if len(dmatches) == 1:
+                dchosen = dmatches[0]
+            elif dmatches:
+                # Prefer the label on the signature's own line/row: its
+                # baseline inside the signature stamp's vertical span.
+                lo = job["py"] - 10
+                hi = job["py"] + job["h"] + 10
+                on_row = [m for m in dmatches
+                          if lo <= m["baseline_y"] <= hi]
+                if len(on_row) == 1:
+                    dchosen = on_row[0]
+                else:
+                    auto_skip = (
+                        f'{len(dmatches)} "Date:" labels appear on page '
+                        f"{pidx + 1} and none could be chosen "
+                        f"unambiguously (refusing to guess)")
+            if dchosen is not None:
+                dop = _beside_op(pidx, dchosen)
+                if dop is not None:
+                    date_ops.append(dop)
+                    date_note = (
+                        f'Date stamped beside "Date:" on page {pidx + 1} '
+                        f"(label found automatically): {date_str} "
+                        f"(timezone {tz}).")
+                    date_where = 'beside "Date:" (found automatically)'
+                    placed = True
+                else:
+                    auto_skip = (
+                        f'the date does not fit beside the "Date:" label '
+                        f"on page {pidx + 1}")
+        if not placed:
             for job in jobs:
                 date_ops.append({"kind": "text", "x": job["px"] + 4,
                                  "y": max(2.0, job["py"] - 14),
@@ -1142,6 +1223,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                                  "page": job["page_idx"]})
             date_note = (f"Date stamped under the signature: {date_str} "
                          f"(timezone {tz}).")
+            if auto_skip:
+                date_note += (f" Automatic placement beside a \"Date:\" "
+                              f"label was not used: {auto_skip}.")
 
     # ---- Resolve the initials stamps (round 5): bottom-right of every
     # page except the last — or of the only page of a 1-page PDF, or of
@@ -1217,11 +1301,12 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 lines.append(f"  WOULD FAIL: {job['fit_error']}")
         if date_ops:
             dop = date_ops[0]
-            where = (f'beside "{date_anchor}"' if date_anchor
-                     else "under the signature")
             lines.append(f"Date: \"{date_str}\" (timezone {tz}) would be "
-                         f"stamped {where} on page {dop['page'] + 1} at "
+                         f"stamped {date_where} on page {dop['page'] + 1} at "
                          f"x={dop['x']:.0f}, y={dop['y']:.0f}.")
+            if auto_skip:
+                lines.append(f"  (Automatic placement beside a \"Date:\" "
+                             f"label was not used: {auto_skip}.)")
         if initials_ops:
             lines.append(f"Initials: \"{initials}\" would be stamped at the "
                          f"bottom-right of page(s) "
