@@ -1,0 +1,33 @@
+name: Tests
+
+# Run the full suite on every push (branches and v* release tags) and on
+# pull requests, so a broken tool or hosted regression can't reach a
+# release unnoticed.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install poppler (pdftoppm, used by the round-2 pixel checks)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Stdio regression suite
+        run: python tests/test_mcp.py
+      - name: Round-2 tool suite (anchors, dry_run, forms)
+        run: python tests/test_round2.py
+      - name: Hosted round-2 suite (sweep, 410 page, HTTP tools)
+        run: python tests/test_hosted_round2.py
+      - name: Round-3 expiry suite (60-minute access expiry)
+        run: python tests/test_round3_expiry.py
+      - name: Multi-user suite (/get-key, isolation, quotas)
+        run: python tests/test_multiuser.py
