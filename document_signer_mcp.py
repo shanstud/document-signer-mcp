@@ -2824,15 +2824,18 @@ def undo_signature(signed_path: str) -> str:
 @mcp.tool(title="Cancel a signature request",
           annotations=_annotations("Cancel a signature request", read_only=False,
                                    destructive=True))
-def cancel_signature_request(document: str = "", signer_name: str = "") -> str:
+def cancel_signature_request(document: str = "", signer_name: str = "",
+                             all_matching: bool = False) -> str:
     """Cancel a signing link you sent: the link stops working at once and the
     request and its files are deleted. For a link sent to the wrong person,
     for the wrong document, or before you change the document.
 
     document / signer_name: which request (as signature_requests lists them).
     Give at least one; if more than one waiting request matches, nothing is
-    cancelled and the matches are listed. A request that is already signed
-    can't be cancelled — the signed copy stays until it expires."""
+    cancelled and the matches are listed — unless all_matching is true,
+    which cancels every waiting request that matches (for example two links
+    made for the same document and person). A request that is already
+    signed can't be cancelled — the signed copy stays until it expires."""
     _gate_rate()
     root = _requests_root()
     me = current_user_id() or "owner"
@@ -2862,22 +2865,37 @@ def cancel_signature_request(document: str = "", signer_name: str = "") -> str:
             return ("That request is already signed, so there's nothing to cancel — "
                     "signature_requests has the signed copy.")
         return "No open signature request matches that."
-    if len(waiting) > 1:
+    if len(waiting) > 1 and not all_matching:
         listing = "\n".join(f"  - {d['document']} — waiting for {d['signer']}"
                              for _, _, d in sorted(waiting, reverse=True))
         raise ValueError(f"{len(waiting)} waiting requests match — say which one "
-                         f"(document and signer):\n{listing}")
-    _, folder, data = waiting[0]
-    with _requests_lock:
-        lock = os.path.join(folder, "signing.lock")
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-        except FileExistsError:
-            raise ValueError("They're signing it right now — check signature_requests in a moment.")
-        shutil.rmtree(folder, ignore_errors=True)
-    return (f"Cancelled: the signing link for {data['document']} (sent to {data['signer']}) "
-            f"no longer works, and the request was deleted.")
+                         f"(document and signer), or pass all_matching=true to cancel "
+                         f"all of them:\n{listing}")
+    done, busy = [], 0
+    for _, folder, data in waiting:
+        with _requests_lock:
+            lock = os.path.join(folder, "signing.lock")
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+            except FileExistsError:
+                busy += 1
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            done.append(data)
+    if not done:
+        raise ValueError("They're signing it right now — check signature_requests in a moment.")
+    if len(done) == 1:
+        msg = (f"Cancelled: the signing link for {done[0]['document']} (sent to "
+               f"{done[0]['signer']}) no longer works, and the request was deleted.")
+    else:
+        msg = (f"Cancelled {len(done)} signing links: "
+               + "; ".join(f"{d['document']} (sent to {d['signer']})" for d in done)
+               + ". They no longer work, and the requests were deleted.")
+    if busy:
+        msg += (f" {busy} more {'is' if busy == 1 else 'are'} being signed right now and "
+                f"{'was' if busy == 1 else 'were'} left alone.")
+    return msg
 
 
 @mcp.tool(title="Signature requests", annotations=_annotations("Signature requests", read_only=True))
