@@ -2591,6 +2591,9 @@ def _complete_request_locked(folder: str, typed_name: str, tz: str,
     data = load_request(folder)
     if data.get("status") == "signed":
         return data
+    if data.get("status") == "declined":
+        raise ValueError("This request was declined, so it can't be signed. "
+                         "Ask the sender for a new link if that was a mistake.")
     if request_expired(data):
         raise ValueError("This signing link has expired.")
     typed_name = " ".join((typed_name or "").split())[:80]
@@ -2726,7 +2729,7 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
                 continue
             if d.get("owner") != me or request_expired(d):
                 continue
-            if d.get("status") != "signed":
+            if d.get("status", "waiting") == "waiting":
                 waiting += 1
             for dirpath, _dirs, files in os.walk(folder_i):
                 held += sum(os.path.getsize(os.path.join(dirpath, f)) for f in files)
@@ -2766,10 +2769,101 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
             f"The link works once, for 72 hours; then the request and its files are "
             f"deleted. It can't be shown again, so if it's lost, just make a new request. "
             f"Anyone with the link can sign, so send it only to {signer_name}. Ask "
-            f"\"has {first} signed?\" any time to get the signed copy.")
+            f"\"has {first} signed?\" any time to get the signed copy — or see it, "
+            f"cancel it or download the signed copy yourself at {base}/files.")
 
 
 SIGNED_FROM_KEY = "/DocumentSignerSignedFrom"
+
+
+def decline_request(folder: str, name: str = "", reason: str = "") -> dict:
+    """The person asked to sign says no (wrong person, wrong document,
+    something to fix): the link stops working and the sender sees it,
+    with the reason. Called by the signing page."""
+    lock = os.path.join(folder, "signing.lock")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        data = load_request(folder)
+        if data.get("status") in ("signed", "declined"):
+            return data
+        raise ValueError("Someone is signing this right now — reload the page in a moment.")
+    data = load_request(folder)
+    if data.get("status", "waiting") != "waiting":
+        return data
+    data.update(status="declined", declined_at=time.time(),
+                declined_name=" ".join((name or "").split())[:80],
+                decline_reason=" ".join((reason or "").split())[:300])
+    save_request(folder, data)
+    return data
+
+
+def my_requests() -> list[dict]:
+    """The current caller's live signature requests, newest first, as plain
+    records (for signature_requests and the website's request list)."""
+    root = _requests_root()
+    me = current_user_id() or "owner"
+    rows = []
+    if root:
+        for rid in os.listdir(root):
+            folder = os.path.join(root, rid)
+            try:
+                data = load_request(folder)
+            except (OSError, ValueError):
+                continue
+            if data.get("owner") != me or request_expired(data):
+                continue
+            signed = request_files(folder, data)[1]
+            rows.append({
+                "id": str(data.get("id", rid[:12])), "folder": folder,
+                "document": data.get("document", ""), "signer": data.get("signer", ""),
+                "status": data.get("status", "waiting"), "created": data.get("created", 0),
+                "hours_left": max(0, int((float(data["expires"]) - time.time()) / 3600)),
+                "signed_name": data.get("signed_name", ""), "signed_at": data.get("signed_at"),
+                "signer_tz": data.get("signer_tz") or "UTC",
+                "declined_name": data.get("declined_name", ""),
+                "decline_reason": data.get("decline_reason", ""),
+                "signed_file": signed if os.path.isfile(signed) else "",
+            })
+    rows.sort(key=lambda r: r["created"], reverse=True)
+    return rows
+
+
+def cancel_request_by_id(req_id: str) -> str:
+    """Cancel one of the caller's waiting requests by its id (the website's
+    Cancel button). Returns a short message; never touches anyone else's."""
+    for r in my_requests():
+        if r["id"] == req_id:
+            if r["status"] != "waiting":
+                return ("Already signed — nothing to cancel." if r["status"] == "signed"
+                        else "Already declined — the link no longer works.")
+            folder = r["folder"]
+            with _requests_lock:
+                lock = os.path.join(folder, "signing.lock")
+                try:
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.close(fd)
+                except FileExistsError:
+                    return "They're signing it right now — try again in a moment."
+                shutil.rmtree(folder, ignore_errors=True)
+            return f"Cancelled the link for {r['document']} (sent to {r['signer']})."
+    return "That request wasn't found (it may have expired)."
+
+
+def can_undo(signed_path: str) -> bool:
+    """True when undo_signature would work on this file (it was signed here
+    and the copy from before is still in the workspace)."""
+    try:
+        rel = (PdfReader(signed_path).metadata or {}).get(SIGNED_FROM_KEY)
+        if not rel:
+            return False
+        source = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(signed_path)),
+                                               str(rel)))
+        _within_workdir(source)
+        return os.path.isfile(source) and source != os.path.realpath(signed_path)
+    except Exception:
+        return False
 
 
 @mcp.tool(title="Undo signature", annotations=_annotations("Undo signature", read_only=False,
@@ -2859,8 +2953,11 @@ def cancel_signature_request(document: str = "", signer_name: str = "",
             if who_q and who_q not in str(data.get("signer", "")).lower():
                 continue
             matches.append((data.get("created", 0), folder, data))
-    waiting = [m for m in matches if m[2].get("status") != "signed"]
+    waiting = [m for m in matches if m[2].get("status", "waiting") == "waiting"]
     if not waiting:
+        if any(m[2].get("status") == "declined" for m in matches):
+            return ("That request was already declined by the signer, so the link "
+                    "no longer works — there's nothing to cancel.")
         if matches:
             return ("That request is already signed, so there's nothing to cancel — "
                     "signature_requests has the signed copy.")
@@ -2904,37 +3001,26 @@ def signature_requests() -> str:
     they have signed, and — once signed — a download link for the signed
     copy. Requests disappear 72 hours after they were created."""
     _gate_rate()
-    root = _requests_root()
-    me = current_user_id() or "owner"
-    rows = []
-    if root:
-        for rid in os.listdir(root):
-            folder = os.path.join(root, rid)
-            try:
-                data = load_request(folder)
-            except (OSError, ValueError):
-                continue
-            if data.get("owner") != me or request_expired(data):
-                continue
-            rows.append((data.get("created", 0), folder, data))
+    rows = my_requests()
     if not rows:
         return "No open signature requests. Make one with request_signature."
     lines = []
-    for _, folder, data in sorted(rows, reverse=True):
-        hours_left = max(0, int((float(data["expires"]) - time.time()) / 3600))
-        if data.get("status") == "signed":
+    for r in rows:
+        if r["status"] == "signed":
             when = datetime.datetime.fromtimestamp(
-                data["signed_at"], _tzinfo(data.get("signer_tz") or "UTC")).strftime(
-                "%d %B %Y, %H:%M %Z")
-            line = (f"✓ {data['document']} — signed by {data.get('signed_name')} "
-                    f"on {when}.")
-            signed = request_files(folder, data)[1]
-            url = _public_download_url(signed) if os.path.isfile(signed) else None
+                r["signed_at"], _tzinfo(r["signer_tz"])).strftime("%d %B %Y, %H:%M %Z")
+            line = f"✓ {r['document']} — signed by {r['signed_name']} on {when}."
+            url = _public_download_url(r["signed_file"]) if r["signed_file"] else None
             if url:
                 line += f" Download (link valid 1 hour): {url}"
+        elif r["status"] == "declined":
+            who = r["declined_name"] or r["signer"]
+            line = f"✗ {r['document']} — declined by {who}"
+            line += f': "{r["decline_reason"]}".' if r["decline_reason"] else "."
+            line += " Fix what's needed and send a new request."
         else:
-            line = (f"… {data['document']} — waiting for {data['signer']} "
-                    f"(link expires in about {hours_left} h).")
+            line = (f"… {r['document']} — waiting for {r['signer']} "
+                    f"(link expires in about {r['hours_left']} h).")
         lines.append(line)
     return "\n".join(lines)
 

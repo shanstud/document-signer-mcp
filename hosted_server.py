@@ -547,6 +547,8 @@ touch-action:none;cursor:crosshair}
 pointer-events:none;font-size:1rem}
 .pad .clear{position:absolute;top:8px;right:8px;width:auto;padding:.35rem .75rem;font-size:.85rem;background:#eef1f5;color:#1c2430}
 .hidden{display:none}
+details.decline{margin-top:1rem;border-top:1px solid #e3e8ef;padding-top:.8rem}
+details.decline summary{cursor:pointer;color:#68707c;font-size:.92rem}
 .big{font-size:3rem;margin:.2rem 0} .center{text-align:center}
 a.dl{display:inline-block;margin-top:.6rem;padding:.85rem 1.4rem;background:#0f1f38;color:#fff;border-radius:12px;
 text-decoration:none;font-weight:700}
@@ -671,6 +673,17 @@ async def sign_page(request: Request):
         return err
     requester = html.escape(data.get("requester", "Someone"))
     document = html.escape(data.get("document", "document.pdf"))
+    if data.get("status") == "declined":
+        reason = data.get("decline_reason", "")
+        said = (f'<p class="small">Your note: “{html.escape(reason)}”</p>' if reason else "")
+        resp = HTMLResponse(_sign_shell(
+            "Declined — Document Signer", "You declined to sign", document,
+            f'<div class="card center"><div class="big">✕</div>'
+            f'<p>{requester} can see that you declined{" and why" if reason else ""}. '
+            f'This link no longer works.</p>{said}'
+            f'<p class="small">Declined by mistake? Ask {requester} to send you a new link.</p></div>'))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     if data.get("status") == "signed":
         heading = "All done ✓" if request.query_params.get("done") else "This document is signed"
         resp = HTMLResponse(_sign_shell("Signed — Document Signer", heading,
@@ -722,7 +735,16 @@ async def sign_page(request: Request):
 {err_html}<button type="submit" id="b">Sign document</button>
 <p class="small center" style="margin-top:.8rem">Visual e-signature with a signing-summary page
 (time and file fingerprints). This link stays open for about {hours} more hours, then the
-request and its files are deleted.</p></form></div>
+request and its files are deleted.</p></form>
+<details class="decline"><summary>Can't sign this? Decline</summary>
+<form method="post" action="/sign/{html.escape(token)}/decline">
+<p class="small" style="margin:.6rem 0">Wrong person, wrong document, or something needs fixing?
+Decline and {requester} will see it, with your note. The link then stops working.</p>
+<label class="field" for="r">Note for {requester} (optional)</label>
+<input type="text" id="r" name="reason" maxlength="300" placeholder="e.g. The amount in point 1 should be $24,500">
+<input type="hidden" name="name" value="{html.escape(data.get('signer', ''), quote=True)}">
+<button type="submit" class="secondary" style="margin-top:.7rem;background:#b3261e">Decline to sign</button>
+</form></details></div>
 <script>
 const $=i=>document.getElementById(i);
 const n=$('n'),p=$('p'),a=$('a'),b=$('b'),c=$('c'),h=$('h'),dv=$('dv');
@@ -785,7 +807,7 @@ async def sign_submit(request: Request):
     folder, data, err = _request_or_page(token)
     if err:
         return err
-    if data.get("status") == "signed":
+    if data.get("status") in ("signed", "declined"):
         return RedirectResponse(f"/sign/{token}", status_code=303)
     try:
         declared = int(request.headers.get("content-length", "0") or 0)
@@ -813,6 +835,21 @@ async def sign_submit(request: Request):
             f"/sign/{token}?e={quote('Something went wrong while signing. Please try again in a moment.')}",
             status_code=303)
     return RedirectResponse(f"/sign/{token}?done=1", status_code=303)
+
+
+async def sign_decline(request: Request):
+    token = request.path_params["token"]
+    folder, data, err = _request_or_page(token)
+    if err:
+        return err
+    if data.get("status") == "waiting" or "status" not in data:
+        form = await request.form()
+        try:
+            await asyncio.to_thread(dsm.decline_request, folder, form.get("name", "") or "",
+                                    form.get("reason", "") or "")
+        except ValueError as e:
+            return RedirectResponse(f"/sign/{token}?e={quote(str(e))}", status_code=303)
+    return RedirectResponse(f"/sign/{token}", status_code=303)
 
 
 async def sign_file(request: Request):
@@ -892,6 +929,7 @@ app = Starlette(routes=[
     Route("/sign/{token}/file", sign_file, methods=["GET"]),
     Route("/sign/{token}", sign_page, methods=["GET"]),
     Route("/sign/{token}", sign_submit, methods=["POST"]),
+    Route("/sign/{token}/decline", sign_decline, methods=["POST"]),
     Mount("/", app=mcp_app),
 ], lifespan=lifespan)
 app.add_middleware(UserGate)

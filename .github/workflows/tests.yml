@@ -47,3 +47,5 @@ jobs:
         run: python tests/test_signing_flow.py
       - name: Hosted paths suite (no server folders in results)
         run: python tests/test_hosted_paths.py
+      - name: Self-service pages (decline, cancel, undo on the website)
+        run: python tests/test_self_service.py
