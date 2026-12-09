@@ -10,6 +10,10 @@ Routes (mounted by hosted_server.py next to the MCP app):
   GET  /files/download/{name}  download one of YOUR uploaded files
   POST /files/delete/{name}    delete one of YOUR uploaded files
   POST /files/delete-all       delete every one of YOUR uploaded files
+  GET  /files/out/{name}       download one of YOUR signed / finished files
+  POST /files/undo/{name}      take off a signature placed by mistake
+  POST /files/requests/{id}/cancel   cancel a signing link you sent
+  GET  /files/requests/{id}/file     download the signed copy of a request
 
 The owner signs in with the portal password (env PORTAL_PASSWORD) and sees
 $MCP_WORKDIR/uploads, as before. Everyone else signs in with the email and
@@ -22,6 +26,7 @@ Uploads auto-delete RETENTION_SECONDS after upload; downloads expire at
 exactly the same age at access time, independent of the sweeps.
 """
 import base64, hashlib, hmac, html, os, time
+from urllib.parse import quote
 
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
@@ -113,6 +118,56 @@ def _prefix_for(request: Request) -> str:
     if info and info[0] == "user":
         return "uploads/"
     return f"{DISPLAY_PREFIX}/uploads/"
+
+
+def _outputs_for(request: Request) -> str:
+    """The finished-files folder (signed copies, created PDFs) this session
+    may see: the owner's outputs/, or the signed-in user's own."""
+    info = _session_info(request.cookies.get(COOKIE_NAME, ""))
+    if info and info[0] == "user":
+        return os.path.join(users_mod.ensure_user_dirs(info[1]), "outputs")
+    return os.path.join(WORKDIR, "outputs") if WORKDIR else ""
+
+
+class _as_session:
+    """Run Document Signer helpers as the signed-in person (same workspace
+    and same request ownership as their Claude connector)."""
+
+    def __init__(self, request: Request):
+        self.info = _session_info(request.cookies.get(COOKIE_NAME, ""))
+
+    def __enter__(self):
+        import document_signer_mcp as dsm
+        self.dsm = dsm
+        if self.info and self.info[0] == "user":
+            root = users_mod.ensure_user_dirs(self.info[1])
+            self.tok = dsm.set_user_context(self.info[1], root, root)
+        else:
+            self.tok = dsm.set_user_context("owner", "", WORKDIR)
+        return dsm
+
+    def __exit__(self, *exc):
+        self.dsm.reset_user_context(self.tok)
+        return False
+
+
+def _output_abspath(dirpath: str, name: str) -> str | None:
+    """A finished file by its exact name — only names actually in the
+    folder, never a path."""
+    if not dirpath or not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    try:
+        if name not in os.listdir(dirpath):
+            return None
+    except OSError:
+        return None
+    path = os.path.join(dirpath, name)
+    return path if os.path.isfile(path) else None
+
+
+def _flash(request: Request) -> str:
+    msg = request.query_params.get("m", "")
+    return (f'<p class="ok">{html.escape(msg[:300])}</p>' if msg else "")
 
 
 def _sweep_dir(path: str, cutoff: float) -> None:
@@ -225,8 +280,12 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8">
 h1{{font-size:1.3rem}} .card{{border:1px solid #d5dbe3;border-radius:10px;padding:1rem;margin:1rem 0}}
 table{{width:100%;border-collapse:collapse}} td,th{{padding:.4rem;border-bottom:1px solid #e5e9ee;text-align:left;font-size:.92rem}}
 code{{background:#f0f2f5;padding:.1rem .3rem;border-radius:4px}} button{{cursor:pointer}}
-.note{{font-size:.85rem;color:#68707c}} .err{{color:#b3261e}}</style></head>
-<body><h1>Document Signer — your files</h1>{body}</body></html>"""
+.note{{font-size:.85rem;color:#68707c}} .err{{color:#b3261e}}
+.ok{{background:#eef7f1;color:#14351f;border-radius:8px;padding:.6rem .8rem}}
+h2{{font-size:1.05rem;margin:.2rem 0 .6rem}} .tag{{font-size:.78rem;padding:.1rem .45rem;border-radius:20px;background:#eef1f5}}
+.tag.signed{{background:#e3f4ea;color:#14532d}} .tag.declined{{background:#fde8e7;color:#8c1d18}}
+.tag.waiting{{background:#fff4dc;color:#7a4b00}} td form{{display:inline}}</style></head>
+<body><h1>Document Signer — your documents</h1>{body}</body></html>"""
 
 
 def _login_page(error: str = "", email: str = "") -> HTMLResponse:
@@ -264,14 +323,73 @@ async def files_page(request: Request) -> HTMLResponse:
         stats_link = ('<div class="card"><p class="note">Owner: '
                       '<a href="/stats">activation stats</a> '
                       '(counts only, no document data).</p></div>')
-    body = f"""
-    <div class="card"><form method="post" action="/files/upload" enctype="multipart/form-data">
+    outdir = _outputs_for(request)
+    orows = ""
+    with _as_session(request) as dsm:
+        outs = []
+        if outdir and os.path.isdir(outdir):
+            for name in os.listdir(outdir):
+                path = os.path.join(outdir, name)
+                if os.path.isfile(path) and not name.startswith("."):
+                    outs.append((os.path.getmtime(path), name, path))
+        for mtime, name, path in sorted(outs, reverse=True):
+            q = quote(name)
+            undo = ""
+            if name.lower().endswith(".pdf") and dsm.can_undo(path):
+                undo = (f'<form method="post" action="/files/undo/{q}" '
+                        f'onsubmit="return confirm(\'Take the signature off {html.escape(name, quote=True)}? '
+                        f'You get back the copy from before it was signed.\')">'
+                        f'<input type="hidden" name="csrf" value="{csrf}">'
+                        f'<button type="submit">Undo signature</button></form>')
+            age = max(0, int((time.time() - mtime) / 60))
+            orows += (f"<tr><td>{html.escape(name)}</td><td>{age} min ago</td>"
+                      f'<td><a href="/files/out/{q}">Download</a> {undo}</td></tr>')
+        reqs = dsm.my_requests()
+    if not orows:
+        orows = '<tr><td colspan="3">Nothing yet. Files you sign or create appear here.</td></tr>'
+    rrows = ""
+    for r in reqs:
+        rid = html.escape(r["id"])
+        if r["status"] == "signed":
+            state = '<span class="tag signed">Signed</span>'
+            who = html.escape(r["signed_name"] or r["signer"])
+            act = (f'<a href="/files/requests/{rid}/file">Download signed copy</a>'
+                   if r["signed_file"] else "")
+        elif r["status"] == "declined":
+            state = '<span class="tag declined">Declined</span>'
+            who = html.escape(r["declined_name"] or r["signer"])
+            note = (f'<br><span class="note">“{html.escape(r["decline_reason"])}”</span>'
+                    if r["decline_reason"] else "")
+            who += note
+            act = '<span class="note">Fix it and send a new request.</span>'
+        else:
+            state = '<span class="tag waiting">Waiting</span>'
+            who = html.escape(r["signer"])
+            act = (f'<form method="post" action="/files/requests/{rid}/cancel" '
+                   f'onsubmit="return confirm(\'Cancel this link? It stops working right away.\')">'
+                   f'<input type="hidden" name="csrf" value="{csrf}">'
+                   f'<button type="submit">Cancel link</button></form>'
+                   f'<br><span class="note">expires in about {r["hours_left"]} h</span>')
+        rrows += (f"<tr><td>{html.escape(r['document'])}<br>{state}</td>"
+                  f"<td>{who}</td><td>{act}</td></tr>")
+    if not rrows:
+        rrows = '<tr><td colspan="3">No signing links right now.</td></tr>'
+    body = f"""{_flash(request)}
+    <div class="card"><h2>Sent for signing</h2>
+    <table><tr><th>Document</th><th>Signer</th><th></th></tr>{rrows}</table>
+    <p class="note">Links last 72 hours. Once someone has signed, their signature can't be removed —
+    cancel and send a fresh copy instead.</p></div>
+    <div class="card"><h2>Your signed and created files</h2>
+    <table><tr><th>File</th><th>Made</th><th></th></tr>{orows}</table>
+    <p class="note">Signed the wrong line? <b>Undo signature</b> gives you back the copy from
+    before (works for an hour, while that copy is kept). Files are deleted after 1 hour.</p></div>
+    <div class="card"><h2>Upload</h2><form method="post" action="/files/upload" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{csrf}">
     <label>Upload a PDF or signature image (max 20 MB)<br>
     <input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required style="margin:.4rem 0"></label>
     <button type="submit" style="padding:.5rem 1rem">Upload</button></form>
     <p class="note">Uploaded files are deleted automatically after 1 hour. In Claude, use the grey path shown for each file.</p></div>
-    <div class="card"><table><tr><th>File</th><th>Size / age</th><th></th></tr>{rows}</table>
+    <div class="card"><h2>Uploaded files</h2><table><tr><th>File</th><th>Size / age</th><th></th></tr>{rows}</table>
     <form method="post" action="/files/delete-all" style="margin-top:.6rem">
     <input type="hidden" name="csrf" value="{csrf}"><button type="submit">Delete all files</button></form></div>
     {stats_link}
@@ -413,6 +531,62 @@ async def delete_all(request: Request):
     return RedirectResponse("/files", status_code=303)
 
 
+async def download_output(request: Request):
+    if not _authed(request):
+        return RedirectResponse("/files", status_code=303)
+    path = _output_abspath(_outputs_for(request), request.path_params["name"])
+    if not path:
+        return PlainTextResponse("not found", status_code=404)
+    if time.time() - os.path.getmtime(path) > RETENTION_SECONDS:
+        return HTMLResponse(_EXPIRED_PAGE, status_code=410)
+    return FileResponse(path, filename=os.path.basename(path))
+
+
+async def undo_output(request: Request):
+    if not _authed(request):
+        return RedirectResponse("/files", status_code=303)
+    form = await request.form()
+    if not _check_csrf(request, form):
+        return PlainTextResponse("bad csrf", status_code=403)
+    path = _output_abspath(_outputs_for(request), request.path_params["name"])
+    if not path:
+        return RedirectResponse("/files?m=" + quote("That file is gone (files last an hour)."),
+                                status_code=303)
+    with _as_session(request) as dsm:
+        try:
+            dsm._internal_call(dsm.undo_signature, path)
+            msg = (f"Signature taken off: {os.path.basename(path)} was deleted and the "
+                   f"copy from before it was signed is back in your list.")
+        except ValueError as e:
+            msg = str(e)
+        msg = dsm._scrub(msg)  # while still signed in as them: no server paths
+    return RedirectResponse("/files?m=" + quote(msg[:280]), status_code=303)
+
+
+async def cancel_request(request: Request):
+    if not _authed(request):
+        return RedirectResponse("/files", status_code=303)
+    form = await request.form()
+    if not _check_csrf(request, form):
+        return PlainTextResponse("bad csrf", status_code=403)
+    with _as_session(request) as dsm:
+        msg = dsm.cancel_request_by_id(request.path_params["rid"])
+    return RedirectResponse("/files?m=" + quote(msg[:280]), status_code=303)
+
+
+async def request_file(request: Request):
+    if not _authed(request):
+        return RedirectResponse("/files", status_code=303)
+    with _as_session(request) as dsm:
+        rows = [r for r in dsm.my_requests() if r["id"] == request.path_params["rid"]]
+    if not rows or not rows[0]["signed_file"]:
+        return PlainTextResponse("not found", status_code=404)
+    path = rows[0]["signed_file"]
+    resp = FileResponse(path, filename=os.path.basename(path), media_type="application/pdf")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 async def health(request: Request):
     return PlainTextResponse("ok")
 
@@ -427,4 +601,8 @@ def portal_routes() -> list:
         Route("/files/download/{name}", download, methods=["GET"]),
         Route("/files/delete/{name}", delete_one, methods=["POST"]),
         Route("/files/delete-all", delete_all, methods=["POST"]),
+        Route("/files/out/{name}", download_output, methods=["GET"]),
+        Route("/files/undo/{name}", undo_output, methods=["POST"]),
+        Route("/files/requests/{rid}/cancel", cancel_request, methods=["POST"]),
+        Route("/files/requests/{rid}/file", request_file, methods=["GET"]),
     ]

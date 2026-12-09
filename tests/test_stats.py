@@ -108,7 +108,7 @@ async def portal_client(email, key):
     client = httpx.AsyncClient(trust_env=False, timeout=30, follow_redirects=True)
     resp = await client.post(BASE + "/files/login",
                              data={"email": email, "password": key})
-    assert resp.status_code == 200 and "your files" in resp.text, resp.status_code
+    assert resp.status_code == 200 and "your documents" in resp.text, resp.status_code
     return client
 
 
@@ -325,7 +325,7 @@ async def main():
                 trust_env=False, timeout=30, follow_redirects=True)
             resp = await owner_client.post(BASE + "/files/login",
                                            data={"password": PORTAL_PW})
-            check("owner portal login works", "your files" in resp.text)
+            check("owner portal login works", "your documents" in resp.text)
             r = await owner_client.get(BASE + "/stats")
             check("GET /stats as owner -> 200", r.status_code == 200,
                   f"status={r.status_code}")
