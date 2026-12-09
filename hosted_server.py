@@ -281,7 +281,7 @@ _TRY_PROMPT = ("Use Document Signer: write a one-page thank-you letter to my tea
 
 
 def _key_page(heading: str, sub: str, body: str, status: int = 200) -> HTMLResponse:
-    return HTMLResponse(_sign_shell("Document Signer — get your free key", heading, sub, body),
+    return HTMLResponse(_sign_shell("Document Signer — get started free", heading, sub, body),
                         status_code=status)
 
 
@@ -296,12 +296,13 @@ async def get_key_page(request: Request):
     <input type="text" id="nm" name="name" required maxlength="120" autocomplete="name">
     <label class="field" for="em" style="margin-top:.8rem">Email</label>
     <input type="email" id="em" name="email" required autocomplete="email">
-    <button type="submit" style="margin-top:1rem">Get my free key</button></form>
+    <button type="submit" style="margin-top:1rem">Get started — free</button></form>
+    <p class="small center" style="margin-top:.5rem">Takes 10 seconds: just your name and email.</p>
     <p class="small" style="margin-top:1rem">Your name and email are used only to issue and administer your key —
     never sold. Files are private to your key and deleted one hour after creation; download
     links can be opened by anyone who has the link until they expire.
     <a href="https://shanstud.github.io/document-signer/privacy/">Privacy details</a></p></div>"""
-    return _key_page("Sign PDFs just by asking Claude", "Get your free key in 10 seconds", body)
+    return _key_page("Sign PDFs just by asking Claude", "Free · takes 10 seconds", body)
 
 
 async def get_key_issue(request: Request):
@@ -370,7 +371,8 @@ async def root_page(request: Request):
       <div><b>Just ask</b><span>“Sign this” — Claude does the rest</span></div>
       <div><b>Send for signing</b><span>The other person signs in their browser</span></div>
       <div><b>Free</b><span>No install, nothing to pay</span></div></div>
-    <a class="dl" style="background:#1d9e57;margin-top:1.2rem" href="/get-key">Get your free key</a>
+    <a class="dl" style="background:#1d9e57;margin-top:1.2rem" href="/get-key">Get started — free</a>
+    <p class="small" style="margin-top:.5rem">Takes 10 seconds: just your name and email.</p>
     <p class="small" style="margin-top:1rem">Files are private to your key and deleted one hour
     after creation. Already set up? <a href="/files">Your files</a> ·
     <a href="https://documentsigner.online">Main site</a></p></div>"""
