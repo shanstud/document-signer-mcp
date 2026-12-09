@@ -207,6 +207,34 @@ def _resolve_output(path: str) -> str:
     return _resolve(path)
 
 
+def _shown(path: str) -> str:
+    """A path as the caller should see it. Hosted users get a short path
+    inside their workspace ("outputs/signed.pdf"), never the server's real
+    folders; the owner and local mode see the path unchanged."""
+    if not path or not _in_hosted_mode() or current_user_id() == "owner":
+        return path
+    base = _CTX_BASE.get()
+    try:
+        if base and os.path.commonpath([os.path.realpath(path), os.path.realpath(base)]) \
+                == os.path.realpath(base):
+            return os.path.relpath(os.path.realpath(path), os.path.realpath(base))
+    except ValueError:
+        pass
+    return os.path.basename(path)
+
+
+def _scrub(text: str) -> str:
+    """Replace any server folder of the caller's workspace in a message
+    with nothing, so hosted users only ever see short paths."""
+    if not text or not _in_hosted_mode() or current_user_id() == "owner":
+        return text
+    base = _CTX_BASE.get()
+    for root in {base, os.path.realpath(base)} if base else ():
+        if root:
+            text = text.replace(root.rstrip("/") + "/", "")
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Hosted quotas (round 4): human-readable errors, never stack traces.
 # Applied only when a hosted user context is active.
@@ -315,7 +343,8 @@ def _within_workdir(path: str) -> None:
         return
     root = os.path.realpath(root)
     if os.path.commonpath([os.path.realpath(path), root]) != root:
-        raise ValueError(f"Path is outside the allowed working directory ({root}): {path}")
+        raise ValueError(f"That file is outside the allowed working directory (your workspace): {_shown(path)}" if _in_hosted_mode() and current_user_id() != "owner"
+                         else f"Path is outside the allowed working directory ({root}): {path}")
 
 
 def _check_new_output(input_path: str, output_path: str) -> None:
@@ -329,12 +358,12 @@ def _check_new_output(input_path: str, output_path: str) -> None:
             raise ValueError("Output is the same file as the input (hard link) — "
                              "the original is never overwritten.")
         raise ValueError(f"Output file already exists and will not be overwritten: "
-                         f"{output_path} — pick a new output name.")
+                         f"{_shown(output_path)} — pick a new output name.")
 
 
 def _check_paths(input_path: str, output_path: str) -> None:
     if not os.path.isfile(input_path):
-        raise ValueError(f"Input file not found: {input_path}")
+        raise ValueError(f"Input file not found: {_shown(input_path)}")
     _within_workdir(input_path)
     _check_new_output(input_path, output_path)
 
@@ -342,7 +371,7 @@ def _check_paths(input_path: str, output_path: str) -> None:
 def _open_reader(path: str) -> PdfReader:
     reader = PdfReader(path)
     if reader.is_encrypted:
-        raise ValueError(f"{path} is password-protected — decrypt it first; encrypted PDFs are not supported.")
+        raise ValueError(f"{_shown(path)} is password-protected — decrypt it first; encrypted PDFs are not supported.")
     return reader
 
 
@@ -550,6 +579,7 @@ def _public_download_url(output_path: str):
 
 
 def _with_download(result: str, output_paths) -> str:
+    result = _scrub(result)
     if isinstance(output_paths, str):
         output_paths = [output_paths]
     urls = [u for u in (_public_download_url(p) for p in output_paths) if u]
@@ -570,7 +600,7 @@ def pdf_info(input_path: str) -> str:
     _gate_rate()
     input_path = _resolve(input_path)
     if not os.path.isfile(input_path):
-        raise ValueError(f"Input file not found: {input_path}")
+        raise ValueError(f"Input file not found: {_shown(input_path)}")
     _within_workdir(input_path)
     _gate_file_size(input_path)
     reader = PdfReader(input_path)
@@ -604,7 +634,7 @@ def find_signature_spots(input_path: str) -> str:
     _gate_rate()
     input_path = _resolve(input_path)
     if not os.path.isfile(input_path):
-        raise ValueError(f"Input file not found: {input_path}")
+        raise ValueError(f"Input file not found: {_shown(input_path)}")
     _within_workdir(input_path)
     _gate_file_size(input_path)
     reader = _open_reader(input_path)
@@ -1036,7 +1066,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     if signature_image:
         signature_image = _resolve(signature_image)
     if not os.path.isfile(input_path):
-        raise ValueError(f"Input file not found: {input_path}")
+        raise ValueError(f"Input file not found: {_shown(input_path)}")
     _within_workdir(input_path)
     _gate_file_size(input_path)
     if signature_image:
@@ -1583,7 +1613,7 @@ def split_pdf(input_path: str, output_path: str, pages: str = "", each: bool = F
     if each:
         output_path = _resolve_output(output_path)
         if not os.path.isfile(input_path):
-            raise ValueError(f"Input file not found: {input_path}")
+            raise ValueError(f"Input file not found: {_shown(input_path)}")
         _within_workdir(input_path)
         _within_workdir(output_path)
     else:
@@ -1758,7 +1788,7 @@ def list_form_fields(pdf_path: str) -> str:
     _gate_rate()
     pdf_path = _resolve(pdf_path)
     if not os.path.isfile(pdf_path):
-        raise ValueError(f"Input file not found: {pdf_path}")
+        raise ValueError(f"Input file not found: {_shown(pdf_path)}")
     _within_workdir(pdf_path)
     _gate_file_size(pdf_path)
     reader = _open_reader(pdf_path)
@@ -1812,7 +1842,7 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "",
                          "field name -> value.")
     pdf_path = _resolve(pdf_path)
     if not os.path.isfile(pdf_path):
-        raise ValueError(f"Input file not found: {pdf_path}")
+        raise ValueError(f"Input file not found: {_shown(pdf_path)}")
     _within_workdir(pdf_path)
     _gate_file_size(pdf_path)
     reader = _open_reader(pdf_path)
@@ -2038,7 +2068,7 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
     _within_workdir(output_path)
     if os.path.exists(output_path):
         raise ValueError(f"Output file already exists and will not be overwritten: "
-                         f"{output_path} — pick a new output name.")
+                         f"{_shown(output_path)} — pick a new output name.")
     _gate_storage(len(text.encode()) * 2)
 
     styles = getSampleStyleSheet()
@@ -2377,7 +2407,7 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
                          "setup, send them the PDF to sign instead.")
     src = _resolve(input_path)
     if not os.path.isfile(src):
-        raise ValueError(f"Input file not found: {input_path}")
+        raise ValueError(f"Input file not found: {_shown(input_path)}")
     _within_workdir(src)
     _gate_file_size(src)
     signer_name = " ".join((signer_name or "").split())[:80]
