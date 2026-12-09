@@ -42,36 +42,37 @@ from mcp.types import Icon, ToolAnnotations
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, NameObject
 
-SERVER_INSTRUCTIONS = """Document Signer signs, fills, merges and splits PDFs. Keep it effortless
-for the person: they should only have to say what they want signed.
+SERVER_INSTRUCTIONS = """Document Signer signs, fills, merges and splits PDFs. Keep it effortless:
+the person should only have to say what they want signed.
 
-Getting the document in (never send the person to a portal if you can avoid it):
-- A document you drafted in this chat: call create_pdf with its text.
-  Put each signature line on its own line, e.g. "Signature: ________".
-- A file the person gave you in the chat: call upload_file with its bytes
-  (base64; for a large file, send parts and the SHA-256).
-- Otherwise call list_files to see what they already uploaded.
+Getting the document in (don't send the person to a portal):
+- A document you drafted in this chat: create_pdf with its text, each
+  signature line on its own line, e.g. "Signature: ________".
+- A file the person gave you in the chat: upload_file with its bytes
+  (base64; for a large file send parts in order, with the SHA-256).
+- Otherwise list_files shows what they already uploaded.
 
-Who is signing:
-- If the person signs, use their saved signature: call sign_pdf with no name
-  or image and it is used automatically. If nothing is saved yet, ask their
-  name once and offer to save it with save_my_signature.
+Signing for the person:
+1. find_signature_spots to see the lines.
+2. Confirm ONCE, in one short line: document, who signs, which line, and
+   that today's date goes on the Date line if there is one. Example:
+   "I'll sign consent.pdf as Alex Example beside 'By:' and date it — OK?"
+   Don't ask anything else, and don't ask again after a yes.
+3. sign_pdf with anchor= the label (anchor_index when it repeats),
+   add_date=true when there's a Date line, tz= the person's timezone.
+   Leave name empty to use their saved signature (or the name on their
+   key); output_path can be left empty.
+4. Show the preview and give the download link.
+If they'd like to sign the same way every time, offer save_my_signature.
 
-Signing:
-1. find_signature_spots to see the signing lines.
-2. Confirm ONCE, in one short message: the document, who signs, and which
-   lines (and whether to add today's date). Don't ask again after a yes.
-3. sign_pdf with anchor= the label (anchor_index when it repeats, or
-   placements for several lines in one call), tz= the person's timezone.
-4. Show the preview, and give the download link from the result.
-
-Someone else needs to sign too (a partner, client, landlord):
-- Sign the person's own lines first, then call request_signature on the
-  signed copy for the other person's line. Give them the link to send.
+Someone else needs to sign (a partner, client, landlord):
+- Sign the person's own lines first, then request_signature on the signed
+  copy for the other person's line (anchor_index if the label repeats).
+- Give the person the ready-to-send message from the result.
 - Later, signature_requests shows who has signed and gives the signed copy.
 
-Results are visual signatures, not certified digital signatures; say so
-only if the person's situation might need a certified one."""
+Results are visual signatures, not certified digital signatures; mention
+it only if the person's situation might need a certified one."""
 
 mcp = FastMCP(
     "document-signer",
@@ -318,7 +319,7 @@ def _workspace_usage() -> int:
     skip_users = bool(_WORKDIR) and os.path.realpath(root) == os.path.realpath(_WORKDIR)
     for dirpath, dirs, files in os.walk(root):
         if skip_users and os.path.realpath(dirpath) == os.path.realpath(root):
-            dirs[:] = [d for d in dirs if d != "users"]
+            dirs[:] = [d for d in dirs if d not in ("users", "requests", "profile")]
         for name in files:
             try:
                 total += os.path.getsize(os.path.join(dirpath, name))
@@ -580,6 +581,8 @@ def _public_download_url(output_path: str):
 
 def _with_download(result: str, output_paths) -> str:
     result = _scrub(result)
+    if _CTX_INTERNAL.get():
+        return result  # a tool calling a tool: no extra download copy
     if isinstance(output_paths, str):
         output_paths = [output_paths]
     urls = [u for u in (_public_download_url(p) for p in output_paths) if u]
@@ -1043,16 +1046,24 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     _gate_rate()
     # The timezone every stamp in this call uses: the caller's `tz`,
     # else the server-configured DS_DEFAULT_TZ, else UTC.
+    signed_as_note = ""
     if not name and not signature_image:
         saved = _load_profile()
         if saved.get("signature_image") and os.path.isfile(saved["signature_image"]):
             signature_image = saved["signature_image"]
         elif saved.get("name"):
             name = saved["name"]
+        elif _account_name():
+            name = _account_name()
+            signed_as_note = (f' Signed as "{name}" (the name on your key) — say '
+                              f'"save my signature as …" to use a different one.')
         if not tz and saved.get("timezone"):
             tz = saved["timezone"]
     elif not tz:
         tz = _load_profile().get("timezone", "")
+    signer_display = " ".join((name or "").split())
+    if name:
+        name = "  ".join(name.split())  # handwriting fonts run words together
     tz = _resolve_tz(tz)
     if add_summary_page is None:
         add_summary_page = _in_hosted_mode()
@@ -1065,8 +1076,20 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     input_path = _resolve(input_path)
     if signature_image:
         signature_image = _resolve(signature_image)
+        if not os.path.isfile(signature_image):
+            raise ValueError(f"Signature image not found: {_shown(signature_image)}")
+        _within_workdir(signature_image)
     if not os.path.isfile(input_path):
         raise ValueError(f"Input file not found: {_shown(input_path)}")
+    if not output_path and not dry_run:
+        stem = os.path.splitext(os.path.basename(input_path))[0]
+        output_path = f"{stem}-signed.pdf"
+        n_try = 2
+        while os.path.exists(_resolve_output(output_path)):
+            output_path = f"{stem}-signed-{n_try}.pdf"
+            n_try += 1
+        if not _in_hosted_mode():
+            output_path = os.path.join(os.path.dirname(input_path), output_path)
     _within_workdir(input_path)
     _gate_file_size(input_path)
     if signature_image:
@@ -1280,9 +1303,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 dlimit = min(dlimit, match["next_x"] - 4)
             if dx + dw > dlimit:
                 return None
-            return {"kind": "text", "x": dx, "y": match["baseline_y"],
+            return {"kind": "text", "x": dx, "y": match["baseline_y"] + 1.5,
                     "text": date_str, "font": "Helvetica", "size": 11,
-                    "color": "#333333", "page": pidx}
+                    "color": "#14213d", "page": pidx}
 
         placed = False
         auto_skip = ""  # why automatic placement was not used, if it wasn't
@@ -1525,7 +1548,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         signed_hash = hashlib.sha256(signed_buf.getvalue()).hexdigest()
         timestamp = (datetime.datetime.now(_tzinfo(tz)).strftime(
             "%d %B %Y, %H:%M:%S %Z") + f" ({tz})")
-        signer_label = (name if name else
+        signer_label = (signer_display if name else
                         f"signature image ({os.path.basename(signature_image)})")
         last = writer.pages[len(writer.pages) - 1]
         writer.add_page(_summary_page(
@@ -1559,7 +1582,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         msg += " " + date_note
     if initials_note:
         msg += " " + initials_note
-    msg += summary_note
+    msg += summary_note + signed_as_note
     result_text = _with_download(msg, output_path)
     # The signed file is written and the result built: this signing
     # SUCCEEDED (every failure path above raises). Note the first one.
@@ -1917,7 +1940,7 @@ UPLOAD_EXTS = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd
 def _uploads_dir() -> str:
     """The caller's uploads/ folder: the user's workspace in hosted mode,
     $MCP_WORKDIR for the owner / local HTTP mode, else the current folder."""
-    root = _CTX_BASE.get() or _WORKDIR or os.getcwd()
+    root = _CTX_BASE.get() or _WORKDIR or _local_home()
     path = os.path.join(root, "uploads")
     os.makedirs(path, exist_ok=True)
     return path
@@ -1969,26 +1992,46 @@ def upload_file(filename: str, content_base64: str, part: int = 1, last: bool = 
     name = _safe_upload_name(filename)
     if part < 1:
         raise ValueError("part starts at 1.")
+    raw = "".join((content_base64 or "").split())
+    if len(raw) > (MAX_FILE_BYTES // 3 + 1) * 4:
+        raise ValueError("That file is larger than the 20 MB limit per file — "
+                         "split or compress it first.")
     try:
-        chunk = base64.b64decode("".join((content_base64 or "").split()), validate=True)
+        chunk = base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError):
         raise ValueError("content_base64 is not valid base64 — send the file's bytes "
                          "base64-encoded, with nothing else in the string.")
-    if not chunk:
+    if not chunk and (part == 1 or not last):
         raise ValueError("content_base64 is empty.")
     folder = _uploads_dir()
     final = os.path.join(folder, name)
     partial = final + ".part"
+    progress = final + ".part.json"  # next expected part + hash of the last one
     _within_workdir(final)
     if os.path.exists(final):
         raise ValueError(f"{_tool_path(final)} already exists and will not be overwritten "
                          f"— pick a new file name.")
+    chunk_hash = hashlib.sha256(chunk).hexdigest()
+    state = {}
     if part == 1:
-        if os.path.exists(partial):
-            os.remove(partial)
-    elif not os.path.exists(partial):
-        raise ValueError(f"Part {part} arrived but there is no upload in progress for "
-                         f"{name} — start again with part=1.")
+        for stale in (partial, progress):
+            if os.path.exists(stale):
+                os.remove(stale)
+    else:
+        try:
+            with open(progress, encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        if not os.path.exists(partial) or not state:
+            raise ValueError(f"Part {part} arrived but there is no upload in progress for "
+                             f"{name} — start again with part=1.")
+        expected = int(state.get("next", 0))
+        if part == expected - 1 and chunk_hash == state.get("last_hash") and not last:
+            return f"Part {part} of {name} was already received — send part {expected}."
+        if part != expected:
+            raise ValueError(f"Expected part {expected} of {name}, got part {part}. "
+                             f"Send the parts in order, or start again with part=1.")
     so_far = os.path.getsize(partial) if os.path.exists(partial) else 0
     if so_far + len(chunk) > MAX_FILE_BYTES:
         if os.path.exists(partial):
@@ -1998,6 +2041,8 @@ def upload_file(filename: str, content_base64: str, part: int = 1, last: bool = 
     _gate_storage(len(chunk))
     with open(partial, "ab") as f:
         f.write(chunk)
+    with open(progress, "w", encoding="utf-8") as f:
+        json.dump({"next": part + 1, "last_hash": chunk_hash}, f)
     if not last:
         return (f"Received part {part} of {name} ({so_far + len(chunk)} bytes so far). "
                 f"Send part {part + 1}, with last=true on the final part.")
@@ -2006,14 +2051,22 @@ def upload_file(filename: str, content_base64: str, part: int = 1, last: bool = 
     digest = hashlib.sha256(data).hexdigest()
     if sha256 and sha256.strip().lower() != digest:
         os.remove(partial)
+        if os.path.exists(progress):
+            os.remove(progress)
         raise ValueError(f"The file arrived damaged: its SHA-256 is {digest}, not the "
                          f"{sha256.strip()} you sent. Nothing was kept — upload it again.")
     magic = UPLOAD_EXTS[os.path.splitext(name)[1].lower()]
     if not data.startswith(magic):
         os.remove(partial)
+        if os.path.exists(progress):
+            os.remove(progress)
         raise ValueError(f"{name} doesn't look like a real "
                          f"{os.path.splitext(name)[1][1:].upper()} file — nothing was kept.")
     os.replace(partial, final)
+    try:
+        os.remove(progress)
+    except OSError:
+        pass
     extra = ""
     if name.lower().endswith(".pdf"):
         try:
@@ -2025,6 +2078,15 @@ def upload_file(filename: str, content_base64: str, part: int = 1, last: bool = 
     return (f"Uploaded {_tool_path(final)} ({len(data)} bytes{extra}, SHA-256 {digest}). "
             f"Use this path with sign_pdf, pdf_info or find_signature_spots. "
             f"Hosted uploads are deleted automatically after one hour.")
+
+
+def _latin_ok(ch: str) -> bool:
+    """True when the built-in PDF fonts can draw `ch` (Windows-1252)."""
+    try:
+        ch.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def _inline_markup(text: str) -> str:
@@ -2060,10 +2122,19 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
         raise ValueError("text is empty — pass the document's text.")
     if len(text) > 200_000:
         raise ValueError("That text is too long for one PDF (200,000 characters max).")
+    unsupported = sorted({c for c in text if not c.isspace() and c not in "\u2022\u2014\u2013\u2018\u2019\u201c\u201d"
+                          and not _latin_ok(c)})
+    if unsupported:
+        raise ValueError("create_pdf can't show these characters yet: "
+                         + " ".join(unsupported[:12])
+                         + ". Write them in Latin letters, or make the PDF elsewhere and "
+                           "send it with upload_file.")
     if not output_path:
         raise ValueError("Give an output_path, e.g. consent.pdf.")
     if not output_path.lower().endswith(".pdf"):
         output_path += ".pdf"
+    if not _in_hosted_mode() and not _WORKDIR and os.path.dirname(output_path) in ("", "."):
+        output_path = os.path.join(_local_home(), os.path.basename(output_path))
     output_path = _resolve_output(output_path)
     _within_workdir(output_path)
     if os.path.exists(output_path):
@@ -2080,17 +2151,24 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
     h2 = ParagraphStyle("ds_h2", parent=body, fontName="Helvetica-Bold", fontSize=12.5,
                         leading=16, spaceBefore=6, spaceAfter=6)
 
-    flow, items, kind = [], [], None
+    flow, items, kind, start_no = [], [], None, 1
 
     def flush_list():
-        nonlocal items, kind
+        nonlocal items, kind, start_no
         if items:
-            flow.append(ListFlowable(
-                [ListItem(Paragraph(_inline_markup(t), body), leftIndent=18) for t in items],
-                bulletType="1" if kind == "ol" else "bullet", start=1,
-                leftIndent=18, bulletFontName="Helvetica", bulletFontSize=11))
+            if kind == "ol":
+                lf = ListFlowable(
+                    [ListItem(Paragraph(_inline_markup(t), body), leftIndent=22) for t in items],
+                    bulletType="1", start=start_no, bulletFormat="%s.",
+                    leftIndent=22, bulletFontName="Helvetica", bulletFontSize=11)
+            else:
+                lf = ListFlowable(
+                    [ListItem(Paragraph(_inline_markup(t), body), leftIndent=18) for t in items],
+                    bulletType="bullet", start="\u2022",
+                    leftIndent=18, bulletFontName="Helvetica", bulletFontSize=11)
+            flow.append(lf)
             flow.append(Spacer(1, 4))
-        items, kind = [], None
+        items, kind, start_no = [], None, 1
 
     import re as _re
     para: list = []
@@ -2101,14 +2179,28 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
             flow.append(Paragraph(_inline_markup(" ".join(para)), body))
         para = []
 
-    for raw in text.replace("\r\n", "\n").split("\n"):
+    lines = text.replace("\r\n", "\n").split("\n")
+
+    def next_nonblank(i):
+        for j in range(i + 1, len(lines)):
+            if lines[j].strip():
+                return lines[j].strip()
+        return ""
+
+    for i, raw in enumerate(lines):
         line = raw.rstrip()
         stripped = line.strip()
-        ol = _re.match(r"^\d+[.)]\s+(.*)$", stripped)
-        ul = _re.match(r"^[-*•]\s+(.*)$", stripped)
+        ol = _re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
+        ul = _re.match(r"^[-*\u2022]\s+(.*)$", stripped)
         if not stripped:
             flush_para()
-            flush_list()
+            # A blank line between list items keeps the list (and its
+            # numbering) going; anything else ends it.
+            nxt = next_nonblank(i)
+            same = (kind == "ol" and _re.match(r"^\d+[.)]\s+", nxt)) or \
+                   (kind == "ul" and _re.match(r"^[-*\u2022]\s+", nxt))
+            if not same:
+                flush_list()
         elif stripped.startswith("# "):
             flush_para(); flush_list()
             flow.append(Paragraph(_inline_markup(stripped[2:].strip()), h1))
@@ -2120,11 +2212,13 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
             want = "ol" if ol else "ul"
             if kind and kind != want:
                 flush_list()
+            if not items and ol:
+                start_no = int(ol.group(1))
             kind = want
-            items.append((ol or ul).group(1))
+            items.append(ol.group(2) if ol else ul.group(1))
         elif items and raw.startswith(("  ", "\t")):
             items[-1] += " " + stripped  # continuation of a list item
-        elif _re.match(r"^[A-Za-z][\w ./()'-]{0,40}:\s*_{3,}", stripped):
+        elif _re.match(r"^[^\W\d_][\w ./()'-]{0,40}:\s*_{3,}", stripped):
             # A signature / date line keeps its own line so it stays an
             # anchor; a line someone signs on gets room above it for the ink.
             flush_para(); flush_list()
@@ -2156,6 +2250,32 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
 # users/<id>/profile/ for hosted users, <workdir>/profile/ for the owner, and
 # ~/.document-signer/ in local mode. Only what the person chose to save.
 # ---------------------------------------------------------------------------
+def _account_name() -> str:
+    """The name a hosted user gave when they got their key, or ""."""
+    uid = current_user_id()
+    if not uid or uid == "owner":
+        return ""
+    try:
+        import users as _users_mod
+        for u in _users_mod._load()["users"]:
+            if u.get("id") == uid:
+                return " ".join((u.get("name") or "").split())[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def _local_home() -> str:
+    """Where files go in local mode with no MCP_WORKDIR: a visible
+    "Document Signer" folder in Documents (or the home folder), never the
+    current directory, which a desktop app may set to "/"."""
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    root = os.path.join(docs if os.path.isdir(docs) else os.path.expanduser("~"),
+                        "Document Signer")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
 def _profile_dir(create: bool = True) -> str:
     base = _CTX_BASE.get() or _WORKDIR or os.path.join(os.path.expanduser("~"), ".document-signer")
     path = os.path.join(base, "profile")
@@ -2268,7 +2388,7 @@ def save_my_signature(name: str = "", initials: str = "", timezone: str = "",
 # ---------------------------------------------------------------------------
 REQUEST_TTL_SECONDS = int(os.environ.get("DS_REQUEST_TTL_SECONDS", str(72 * 3600)))
 MAX_OPEN_REQUESTS = 20
-_requests_lock = threading.Lock()
+_requests_lock = threading.RLock()
 
 
 def _requests_root() -> str:
@@ -2341,7 +2461,30 @@ def sweep_requests() -> None:
 
 def complete_request(folder: str, typed_name: str, tz: str) -> dict:
     """Sign a request's document with the signer's typed name (called by the
-    signing page). Returns the updated request record."""
+    signing page). Returns the updated request record. Single-use: a lock
+    file claims the request, so two people submitting at once can't both
+    sign; the second gets the first one's result."""
+    lock = os.path.join(folder, "signing.lock")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        data = load_request(folder)
+        if data.get("status") == "signed":
+            return data
+        raise ValueError("Someone is signing this right now — reload the page in a moment.")
+    try:
+        return _complete_request_locked(folder, typed_name, tz)
+    finally:
+        data = load_request(folder)
+        if data.get("status") != "signed":
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
+
+
+def _complete_request_locked(folder: str, typed_name: str, tz: str) -> dict:
     data = load_request(folder)
     if data.get("status") == "signed":
         return data
@@ -2364,6 +2507,8 @@ def complete_request(folder: str, typed_name: str, tz: str) -> dict:
         _internal_call(sign_pdf, src, out, name=typed_name, anchor=one.get("anchor", ""),
                        anchor_index=int(one.get("anchor_index", 0) or 0),
                        page=str(one.get("page", "last")),
+                       offset_x=float(one.get("offset_x", 0) or 0),
+                       offset_y=float(one.get("offset_y", 0) or 0),
                        add_date=bool(data.get("add_date", True)), tz=tz, add_summary_page=True)
     else:
         _internal_call(sign_pdf, src, out, name=typed_name, placements=json.dumps(spec),
@@ -2425,50 +2570,81 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
         if not anchor:
             raise ValueError("Give the label they sign beside, e.g. anchor=\"Signature:\".")
         spec = [{"page": page, "anchor": anchor, "anchor_index": anchor_index}]
-    me = current_user_id() or "owner"
-    open_count = 0
-    for rid in os.listdir(_requests_root()):
-        try:
-            d = load_request(os.path.join(_requests_root(), rid))
-            if d.get("owner") == me and not request_expired(d):
-                open_count += 1
-        except (OSError, ValueError):
-            pass
-    if open_count >= MAX_OPEN_REQUESTS:
-        raise ValueError(f"You already have {MAX_OPEN_REQUESTS} open signature requests. "
-                         f"They clear 72 hours after they were made — or wait for "
-                         f"some to be signed.")
-    # Check the placement now, so the other person never meets a broken link.
+    # Every label must point at exactly one line, so the other person never
+    # meets a "which one?" error they can't answer.
+    reader = _open_reader(src)
+    _gate_pages(len(reader.pages))
+    for item in spec:
+        pg_spec = str(item.get("page", "last"))
+        pidx = len(reader.pages) - 1 if pg_spec == "last" else int(pg_spec) - 1
+        if not 0 <= pidx < len(reader.pages):
+            raise ValueError(f"Page {pg_spec} doesn't exist — the PDF has {len(reader.pages)} pages.")
+        label = item.get("anchor", "")
+        found = _find_anchor_matches(reader.pages[pidx], label) if label else []
+        if label and not found:
+            raise ValueError(f'"{label}" isn\'t on page {pidx + 1}. Check the label with '
+                             f"find_signature_spots.")
+        if len(found) > 1 and not int(item.get("anchor_index", 0) or 0):
+            raise ValueError(
+                f'"{label}" appears {len(found)} times on page {pidx + 1}. Say which line '
+                f"is {signer_name}'s with anchor_index (1 = the first from the top, "
+                f"{len(found)} = the last) — find_signature_spots lists them.")
+    # Check the whole placement now (fit, room), so the link never breaks.
     _internal_call(sign_pdf, src, "", name=signer_name, placements=json.dumps(spec),
                    dry_run=True, add_summary_page=False)
-    token = uuid.uuid4().hex + uuid.uuid4().hex
-    folder = os.path.join(_requests_root(), _token_hash(token))
-    os.makedirs(os.path.join(folder, "original"))
-    shutil.copyfile(src, os.path.join(folder, "original", os.path.basename(src)))
-    requester = (_load_profile().get("name") or "").strip()
-    if not requester and _in_hosted_mode() and current_user_id() not in ("", "owner"):
-        try:
-            import users as _users_mod
-            for u in _users_mod._load()["users"]:
-                if u.get("id") == current_user_id():
-                    requester = u.get("name", "")
-        except Exception:
-            pass
-    now = time.time()
-    save_request(folder, {
-        "id": _token_hash(token)[:12], "owner": current_user_id() or "owner",
-        "requester": requester or "Someone", "signer": signer_name,
-        "document": os.path.basename(src), "message": (message or "").strip()[:600],
-        "placements": spec, "add_date": bool(add_date), "created": now,
-        "expires": now + REQUEST_TTL_SECONDS, "status": "waiting"})
+    size = os.path.getsize(src)
+    me = current_user_id() or "owner"
+    with _requests_lock:
+        waiting, held = 0, 0
+        for rid in os.listdir(_requests_root()):
+            folder_i = os.path.join(_requests_root(), rid)
+            try:
+                d = load_request(folder_i)
+            except (OSError, ValueError):
+                continue
+            if d.get("owner") != me or request_expired(d):
+                continue
+            if d.get("status") != "signed":
+                waiting += 1
+            for dirpath, _dirs, files in os.walk(folder_i):
+                held += sum(os.path.getsize(os.path.join(dirpath, f)) for f in files)
+        if waiting >= MAX_OPEN_REQUESTS:
+            raise ValueError(f"You already have {MAX_OPEN_REQUESTS} requests waiting to be "
+                             f"signed. Each clears when it's signed or 72 hours after it "
+                             f"was made.")
+        if _in_hosted_mode() and held + 2 * size > MAX_WORKSPACE_BYTES:
+            raise ValueError("Your open signature requests already use the 50 MB allowed "
+                             "per person. They clear 72 hours after they were made.")
+        token = uuid.uuid4().hex + uuid.uuid4().hex
+        folder = os.path.join(_requests_root(), _token_hash(token))
+        os.makedirs(os.path.join(folder, "original"))
+        # Show the document by its own name, not "…-signed.pdf" from the
+        # requester's earlier signing.
+        stem, ext = os.path.splitext(os.path.basename(src))
+        for suffix in ("-signed", "_signed", " signed"):
+            if stem.lower().endswith(suffix) and len(stem) > len(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        doc_name = stem + (ext or ".pdf")
+        shutil.copyfile(src, os.path.join(folder, "original", doc_name))
+        requester = (_load_profile().get("name") or "").strip() or _account_name()
+        now = time.time()
+        save_request(folder, {
+            "id": _token_hash(token)[:12], "owner": me,
+            "requester": requester or "Someone", "signer": signer_name,
+            "document": doc_name, "message": (message or "").strip()[:600],
+            "placements": spec, "add_date": bool(add_date), "created": now,
+            "expires": now + REQUEST_TTL_SECONDS, "status": "waiting"})
     link = f"{base}/sign/{token}"
-    return (f"Signature request ready for {signer_name}. Send them this private link:\n"
-            f"{link}\n"
-            f"They open it, check the document, type their name and sign — no account "
-            f"needed. The link works for 72 hours, then the request and its files are "
-            f"deleted. Anyone with the link can sign, so send it only to {signer_name}. "
-            f"Ask \"has {signer_name} signed?\" any time (signature_requests) to get the "
-            f"signed copy.")
+    first = signer_name.split()[0]
+    return (f"Signature request ready for {signer_name}. Here is a message you can send "
+            f"them as it is:\n\n"
+            f"Hi {first}, please sign {doc_name} here — it takes about 30 seconds, no "
+            f"account needed: {link}\n\n"
+            f"The link works once, for 72 hours; then the request and its files are "
+            f"deleted. It can't be shown again, so if it's lost, just make a new request. "
+            f"Anyone with the link can sign, so send it only to {signer_name}. Ask "
+            f"\"has {first} signed?\" any time to get the signed copy.")
 
 
 @mcp.tool(title="Signature requests", annotations=_annotations("Signature requests", read_only=True))

@@ -137,6 +137,7 @@ dsm.mcp.settings.port = int(os.environ.get("PORT", "10000"))
 
 import asyncio
 import html
+import logging
 import json
 import re
 import time
@@ -297,14 +298,9 @@ async def get_key_page(request: Request):
     <input type="email" id="em" name="email" required autocomplete="email">
     <button type="submit" style="margin-top:1rem">Get my free key</button></form>
     <p class="small" style="margin-top:1rem">Your name and email are used only to issue and administer your key —
-    never sold, never used for marketing.
-    <a href="https://documentsigner.online/privacy/">Privacy &amp; terms</a> ·
-    <a href="https://shanstud.github.io/document-signer/privacy/">mirror</a>.</p>
-    <p class="small">Your files are private to your key and deleted one hour after creation
-    (signature requests: 72 hours, so the other person has time to sign). One honest
-    exception: a download link can be opened by anyone who has the link until it expires,
-    so share links the way you would share the file itself. Limits: 20 MB per file, 50 MB
-    per workspace, 200 pages per operation. A new key for the same email replaces the old one.</p></div>"""
+    never sold. Files are private to your key and deleted one hour after creation; download
+    links can be opened by anyone who has the link until they expire.
+    <a href="https://shanstud.github.io/document-signer/privacy/">Privacy details</a></p></div>"""
     return _key_page("Sign PDFs just by asking Claude", "Get your free key in 10 seconds", body)
 
 
@@ -346,10 +342,8 @@ async def get_key_issue(request: Request):
       <p class="small" style="margin-top:.9rem">Then try: <i>“Save my signature as {html.escape(name)}”</i>
       once, and <i>“Send this to Sam to sign”</i> for documents that need someone else.</p>
     </div></div></div>
-    <p class="small center">Files are private to your key and deleted one hour after creation;
-    download links can be opened by anyone who has the link until they expire, so share them like the
-    file itself. Keep your key secret. Prefer zero upload? The
-    <a href="https://documentsigner.online/">browser version</a> never uploads anything.</p>
+    <p class="small center">Keep your key secret — it opens your private workspace.
+    Files are deleted an hour after creation; a saved signature stays until you ask to forget it.</p>
     <script>
     function copyText(id, btn, done) {{
       navigator.clipboard.writeText(document.getElementById(id).textContent.trim())
@@ -368,17 +362,19 @@ async def get_key_issue(request: Request):
 # ---------------------------------------------------------------------------
 async def root_page(request: Request):
     body = """
+    <div class="card"><div class="chat">
+      <p class="you">Sign this lease for me, then send it to Sam to sign.</p>
+      <p class="ai">Done ✓ — signed as you. Here’s the link for Sam; I’ll let you know when it’s signed.</p>
+    </div></div>
     <div class="card center"><div class="perks">
       <div><b>Just ask</b><span>“Sign this” — Claude does the rest</span></div>
       <div><b>Send for signing</b><span>The other person signs in their browser</span></div>
       <div><b>Free</b><span>No install, nothing to pay</span></div></div>
     <a class="dl" style="background:#1d9e57;margin-top:1.2rem" href="/get-key">Get your free key</a>
-    <p class="small" style="margin-top:1rem"><a href="/files">Your files</a> ·
-    <a href="https://documentsigner.online">Main site</a></p>
-    <p class="small">Files are private to your key, processed on the server and deleted one hour
-    after creation. Download links for finished files can be opened by anyone who has the link
-    until they expire (one hour).</p></div>"""
-    return HTMLResponse(_sign_shell("Document Signer", "Sign PDFs just by asking your AI",
+    <p class="small" style="margin-top:1rem">Files are private to your key and deleted one hour
+    after creation. Already set up? <a href="/files">Your files</a> ·
+    <a href="https://documentsigner.online">Main site</a></p></div>"""
+    return HTMLResponse(_sign_shell("Document Signer", "Sign PDFs just by asking Claude",
                                     "Free · private to your key · nothing to install", body))
 
 
@@ -555,6 +551,9 @@ display:flex;align-items:center;justify-content:center}
 font-size:.95rem;word-break:break-all;margin:.5rem 0 .6rem}
 .prompt{background:#f1f5fb;color:#1c2430;font-family:inherit;border-left:4px solid #1d9e57;word-break:normal;overflow-wrap:break-word}
 button.secondary{width:auto;padding:.6rem 1.1rem;font-size:.95rem;background:#0f1f38}
+.chat p{max-width:85%;padding:.7rem .95rem;border-radius:14px;margin:.35rem 0;line-height:1.4}
+.chat .you{margin-left:auto;background:#0f1f38;color:#fff;border-bottom-right-radius:4px}
+.chat .ai{background:#eef7f1;color:#14351f;border-bottom-left-radius:4px}
 """
 
 
@@ -563,7 +562,7 @@ def _sign_shell(title: str, heading: str, sub: str, body: str) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
 <title>{html.escape(title)}</title><style>{_SIGN_CSS}</style></head><body>
-<header><img src="https://documentsigner.online/icon-512.png" alt=""><span class="brand">Document Signer</span>
+<header><img src="/icon-512.png" alt="Document Signer logo"><span class="brand">Document Signer</span>
 <h1>{heading}</h1><p>{sub}</p></header><main>{body}</main></body></html>"""
 
 
@@ -575,9 +574,24 @@ def _sign_message_page(heading: str, text: str, status: int = 200) -> HTMLRespon
     return resp
 
 
-def _page_images(pdf_path: str, limit: int = 12) -> tuple[list, int]:
-    """Base64 PNGs of the first `limit` pages (for the in-page preview)."""
+def _page_images(pdf_path: str, cache_dir: str, limit: int = 12) -> tuple[list, int]:
+    """Base64 PNGs of the first `limit` pages for the in-page preview.
+    Rendered once per request and cached beside it; each page is capped at
+    about 1100 px on its longest side, so an oversized page can't eat the
+    server's memory or time."""
     import base64
+    os.makedirs(cache_dir, exist_ok=True)
+    meta = os.path.join(cache_dir, "pages.json")
+    try:
+        with open(meta, encoding="utf-8") as f:
+            info = json.load(f)
+        out = []
+        for i in range(info["shown"]):
+            with open(os.path.join(cache_dir, f"{i}.png"), "rb") as f:
+                out.append(base64.b64encode(f.read()).decode())
+        return out, info["total"]
+    except (OSError, ValueError, KeyError):
+        pass
     try:
         import pymupdf
     except Exception:
@@ -590,9 +604,17 @@ def _page_images(pdf_path: str, limit: int = 12) -> tuple[list, int]:
         doc = pymupdf.open(pdf_path)
         try:
             total = len(doc)
-            for i in range(min(total, limit)):
-                png = doc[i].get_pixmap(dpi=96).tobytes("png")
+            shown = min(total, limit)
+            for i in range(shown):
+                rect = doc[i].rect
+                longest = max(rect.width, rect.height, 1)
+                dpi = max(10, min(96, int(1100 * 72 / longest)))
+                png = doc[i].get_pixmap(dpi=dpi).tobytes("png")
+                with open(os.path.join(cache_dir, f"{i}.png"), "wb") as f:
+                    f.write(png)
                 out.append(base64.b64encode(png).decode())
+            with open(meta, "w", encoding="utf-8") as f:
+                json.dump({"shown": shown, "total": total}, f)
         finally:
             doc.close()
     except Exception:
@@ -615,11 +637,11 @@ def _request_or_page(token: str):
     return folder, data, None
 
 
-def _signed_body(folder: str, data: dict) -> str:
+def _signed_body(token: str, folder: str, data: dict) -> str:
     signed = dsm.request_files(folder, data)[1]
-    url = dsm._public_download_url(signed) if os.path.isfile(signed) else None
-    dl = (f'<a class="dl" href="{html.escape(url)}">Download your signed copy</a>'
-          f'<p class="small">This download link works for 1 hour.</p>') if url else ""
+    dl = (f'<a class="dl" href="/sign/{html.escape(token)}/file">Download your signed copy</a>'
+          f'<p class="small">Available from this page until the link expires.</p>'
+          ) if os.path.isfile(signed) else ""
     return (f'<div class="card center"><div class="big">✓</div>'
             f'<h2 style="margin:.2rem 0">Signed. Thank you, {html.escape(data.get("signed_name", ""))}!</h2>'
             f'<p>{html.escape(data.get("requester", "The sender"))} now has the signed copy of '
@@ -636,11 +658,13 @@ async def sign_page(request: Request):
     requester = html.escape(data.get("requester", "Someone"))
     document = html.escape(data.get("document", "document.pdf"))
     if data.get("status") == "signed":
-        resp = HTMLResponse(_sign_shell("Signed — Document Signer", "Already signed",
-                                        document, _signed_body(folder, data)))
+        heading = "All done ✓" if request.query_params.get("done") else "This document is signed"
+        resp = HTMLResponse(_sign_shell("Signed — Document Signer", heading,
+                                        document, _signed_body(token, folder, data)))
         resp.headers["Cache-Control"] = "no-store"
         return resp
-    images, total = _page_images(dsm.request_files(folder, data)[0])
+    images, total = await asyncio.to_thread(
+        _page_images, dsm.request_files(folder, data)[0], os.path.join(folder, "preview"))
     pages = "".join(f'<img src="data:image/png;base64,{b}" alt="Page {i + 1}">'
                     for i, b in enumerate(images))
     more = (f'<p class="small center">Showing the first {len(images)} of {total} pages.</p>'
@@ -649,11 +673,20 @@ async def sign_page(request: Request):
     error = request.query_params.get("e", "")
     err_html = f'<p class="err">{html.escape(error)}</p>' if error else ""
     hours = max(1, int((float(data["expires"]) - time.time()) / 3600))
+    spots = []
+    for item in data.get("placements", []):
+        pg = str(item.get("page", "last"))
+        where_pg = "the last page" if pg == "last" else f"page {html.escape(pg)}"
+        spots.append(f'beside “<b>{html.escape(item.get("anchor", ""))}</b>” on {where_pg}')
+    where = (f'<p class="small" style="margin:0 0 .8rem">Your signature goes '
+             f'{" and ".join(spots)}{", with today’s date" if data.get("add_date", True) else ""}.</p>'
+             if spots else "")
     body = f"""
 <div class="card"><p style="margin:0 0 .4rem"><strong>{requester}</strong> asked you to sign
 <strong>{document}</strong>.</p>{note}</div>
 <div class="card"><div class="doc">{pages or '<p class="center">Preview unavailable.</p>'}</div>{more}</div>
 <div class="card"><form method="post" id="f">
+{where}
 <label class="field" for="n">Type your full name</label>
 <input type="text" id="n" name="name" value="{html.escape(data.get('signer', ''), quote=True)}"
  autocomplete="name" maxlength="80" required>
@@ -694,7 +727,34 @@ async def sign_submit(request: Request):
         await asyncio.to_thread(dsm.complete_request, folder, name, form.get("tz", "UTC") or "UTC")
     except ValueError as e:
         return RedirectResponse(f"/sign/{token}?e={quote(str(e))}", status_code=303)
-    return RedirectResponse(f"/sign/{token}", status_code=303)
+    except Exception:
+        return RedirectResponse(
+            f"/sign/{token}?e={quote('Something went wrong while signing. Please try again in a moment.')}",
+            status_code=303)
+    return RedirectResponse(f"/sign/{token}?done=1", status_code=303)
+
+
+async def sign_file(request: Request):
+    """The signed copy, for the person who signed (same token as the page)."""
+    token = request.path_params["token"]
+    folder, data, err = _request_or_page(token)
+    if err:
+        return err
+    signed = dsm.request_files(folder, data)[1]
+    if data.get("status") != "signed" or not os.path.isfile(signed):
+        return RedirectResponse(f"/sign/{token}", status_code=303)
+    resp = FileResponse(signed, filename=os.path.basename(signed), media_type="application/pdf")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+async def icon_file(request: Request):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon-512.png")
+    if not os.path.isfile(path):
+        return PlainTextResponse("not found", status_code=404)
+    resp = FileResponse(path, media_type="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
 
 
 async def sign_font(request: Request):
@@ -747,11 +807,29 @@ app = Starlette(routes=[
     Route("/get-key", get_key_issue, methods=["POST"]),
     Route("/d/{uuid}/{filename}", serve_download, methods=["GET"]),
     Route("/sign-font.ttf", sign_font, methods=["GET"]),
+    Route("/icon-512.png", icon_file, methods=["GET"]),
+    Route("/sign/{token}/file", sign_file, methods=["GET"]),
     Route("/sign/{token}", sign_page, methods=["GET"]),
     Route("/sign/{token}", sign_submit, methods=["POST"]),
     Mount("/", app=mcp_app),
 ], lifespan=lifespan)
 app.add_middleware(UserGate)
+
+class _RedactLinks(logging.Filter):
+    """Access logs must not hold working links: a /sign/ token is the only
+    key to a signature request, and a /d/ id to a finished file."""
+    _pattern = re.compile(r"(/sign/|/d/)[0-9a-f]{8,}")
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._pattern.sub(r"\1[redacted]", a) if isinstance(a, str) else a
+                                for a in record.args)
+        if isinstance(record.msg, str):
+            record.msg = self._pattern.sub(r"\1[redacted]", record.msg)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_RedactLinks())
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=dsm.mcp.settings.port, log_level="info")

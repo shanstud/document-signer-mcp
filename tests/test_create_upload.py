@@ -108,6 +108,29 @@ def main():
     check("multi-part upload reassembles the file", open(dest2, "rb").read() == data)
     check("no .part file left behind", not os.path.exists(dest2 + ".part"))
 
+    # ---- upload_file: parts must arrive in order ----
+    ds.upload_file("order.pdf", a, part=1, last=False)
+    check("a skipped part is refused", refused(ds.upload_file, "order.pdf", c, part=3,
+                                               contains="expected part 2"))
+    ds.upload_file("order.pdf", b, part=2, last=False)
+    dup = ds.upload_file("order.pdf", b, part=2, last=False)
+    check("a retried part is not added twice", "already received" in dup, dup)
+    ds.upload_file("order.pdf", c, part=3, last=True, sha256=digest)
+    check("in-order parts after a retry give the exact file",
+          open(os.path.join(WORK, "uploads", "order.pdf"), "rb").read() == data)
+    check("an oversized upload is refused before decoding",
+          refused(ds.upload_file, "big.pdf", "A" * (28 * 1024 * 1024), contains="20 MB"))
+
+    # ---- create_pdf: lists and characters ----
+    lists = ds.create_pdf("- apple\n- pear\n\n1. one\n\n2. two\n\n3. three\n",
+                          os.path.join(WORK, "lists.pdf"))
+    txt = PdfReader(os.path.join(WORK, "lists.pdf")).pages[0].extract_text()
+    check("bullet lists render", "apple" in txt and "pear" in txt, lists[:60])
+    check("numbering continues across blank lines", "1. one" in txt and "2. two" in txt
+          and "3. three" in txt, txt)
+    check("characters the PDF can't show are refused clearly",
+          refused(ds.create_pdf, "Łukasz 王", os.path.join(WORK, "u.pdf"), contains="can't show"))
+
     # ---- upload_file: refusals ----
     check("wrong sha256 is refused", refused(ds.upload_file, "bad.pdf", b64, sha256="0" * 64,
                                               contains="damaged"))

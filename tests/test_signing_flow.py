@@ -95,8 +95,16 @@ def main():
     tok, root = as_user(alice["id"])
     try:
         check("nothing saved yet", "No signature saved" in ds.save_my_signature())
-        check("sign_pdf with no name and nothing saved asks who is signing",
-              refused(ds.sign_pdf, "x.pdf", "y.pdf", contains="save_my_signature"))
+        ds.create_pdf(DOC, "first.pdf")
+        first = text_of(ds.sign_pdf("outputs/first.pdf", "", anchor="By:", page="1"))
+        check("with nothing saved, signs as the name on the key and says so",
+              'Signed as "Alice Owner"' in first and "save my signature" in first, first[-160:])
+        check("output_path can be left empty (first-signed.pdf)",
+              os.path.isfile(os.path.join(root, "outputs", "first-signed.pdf")))
+        check("a signature image outside the workspace is refused",
+              refused(ds.sign_pdf, "outputs/first.pdf", "z.pdf", anchor="By:", page="1",
+                      signature_image=os.path.join(ROOT, "demo-files", "signature.png"),
+                      contains="outside"))
         r = ds.save_my_signature(name="Alice  Owner", initials="A O", timezone="America/New_York")
         check("save_my_signature saves name, initials, timezone",
               'typed name "Alice Owner"' in r and 'initials "AO"' in r and "America/New_York" in r, r)
@@ -143,10 +151,15 @@ def main():
         check("request_signature checks the placement first",
               refused(ds.request_signature, "outputs/mine.pdf", "Sam Partner",
                       anchor="Nowhere label:", page="1"))
+        ds.create_pdf(DOC + "\nWitness\n\nSignature: ____________________\n", "two.pdf")
+        check("a repeated label is refused with a clear way to choose",
+              refused(ds.request_signature, "outputs/two.pdf", "Sam Partner", anchor="Signature:",
+                      page="1", contains="anchor_index"))
         out = ds.request_signature("outputs/mine.pdf", "Sam Partner", anchor="Signature:",
                                    page="1", message="Hi Sam, here's the consent.")
         m = re.search(r"https://example\.test/sign/([0-9a-f]{64})", out)
         check("request_signature returns a private link", bool(m), out[:120])
+        check("result includes a ready-to-send message", "Hi Sam, please sign mine.pdf" in out, out[:200])
         token = m.group(1)
         check("only a hash of the link token is stored on disk",
               not os.path.isdir(os.path.join(WORK, "requests", token))
@@ -171,6 +184,8 @@ def main():
           "Alice Owner" in text and "mine.pdf" in text, "")
     check("page shows the message", "Hi Sam, here's the consent." in text)
     check("page previews the document", "data:image/png;base64," in page.text)
+    check("page says where the signature goes", "Your signature goes beside" in text and "Signature:" in text)
+    check("preview is cached", os.path.isfile(os.path.join(ds.request_dir_for_token(token), "preview", "0.png")))
     check("name is pre-filled", 'value="Sam Partner"' in page.text)
     check("page is not cached or framed",
           "no-store" in page.headers.get("cache-control", "")
@@ -188,7 +203,13 @@ def main():
     check("signer gets a download link", "Download your signed copy" in done)
     again = client.post(f"/sign/{token}", data={"name": "Mallory", "agree": "1", "tz": "UTC"})
     check("the link can't be used to sign twice",
-          "Already signed" in html.unescape(again.text) and "Mallory" not in again.text)
+          "This document is signed" in html.unescape(again.text) and "Mallory" not in again.text)
+    check("signer sees an 'All done' heading right after signing", "All done ✓" in done)
+    dl = client.get(f"/sign/{token}/file")
+    check("signer can download the signed copy from the page",
+          dl.status_code == 200 and dl.content.startswith(b"%PDF"))
+    check("downloading makes no extra copies on the server",
+          not os.path.isdir(os.path.join(WORK, "d")) or not os.listdir(os.path.join(WORK, "d")))
 
     folder = ds.request_dir_for_token(token)
     signed_pdf = ds.request_files(folder, ds.load_request(folder))[1]
@@ -209,6 +230,33 @@ def main():
     finally:
         ds.reset_user_context(tok)
 
+    # ---------------- two people submitting at once ----------------
+    tok, _ = as_user(alice["id"])
+    try:
+        out2 = ds.request_signature("outputs/mine.pdf", "Pat Two", anchor="Signature:", page="1")
+    finally:
+        ds.reset_user_context(tok)
+    token2 = re.search(r"/sign/([0-9a-f]{64})", out2).group(1)
+    folder2 = ds.request_dir_for_token(token2)
+    import threading
+    results = []
+
+    def submit(name):
+        try:
+            results.append(ds.complete_request(folder2, name, "UTC").get("signed_name"))
+        except ValueError as e:
+            results.append("refused: " + str(e))
+
+    threads = [threading.Thread(target=submit, args=(n,)) for n in ("First Person", "Second Person")]
+    for t_ in threads:
+        t_.start()
+    for t_ in threads:
+        t_.join()
+    final = ds.load_request(folder2)
+    check("only one of two simultaneous signers signs",
+          final.get("status") == "signed" and sum(1 for r in results if r == final["signed_name"]) >= 1
+          and len({r for r in results if not r.startswith("refused")}) == 1, str(results))
+
     # ---------------- bad and expired links ----------------
     check("unknown link gets a friendly page",
           client.get("/sign/" + "0" * 64).status_code == 404)
@@ -228,7 +276,7 @@ def main():
             made += 1
         check("open requests are capped",
               refused(ds.request_signature, "outputs/consent.pdf", "Sam", anchor="Signature:",
-                      page="1", contains="open signature requests"), f"made={made}")
+                      page="1", contains="waiting to be signed"), f"made={made}")
     finally:
         ds.reset_user_context(tok)
     saved = os.environ.pop("MCP_PUBLIC_BASE_URL")
