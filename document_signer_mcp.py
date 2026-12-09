@@ -42,8 +42,30 @@ from mcp.types import Icon, ToolAnnotations
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, NameObject
 
+SERVER_INSTRUCTIONS = """Document Signer signs, fills, merges and splits PDFs. Keep it effortless
+for the person: they should only have to say what they want signed.
+
+Getting the document in (never send the person to a portal if you can avoid it):
+- A document you drafted in this chat: call create_pdf with its text.
+  Put each signature line on its own line, e.g. "Signature: ________".
+- A file the person gave you in the chat: call upload_file with its bytes
+  (base64; for a large file, send parts and the SHA-256).
+- Otherwise call list_files to see what they already uploaded.
+
+Signing:
+1. find_signature_spots to see the signing lines.
+2. Confirm ONCE, in one short message: the document, who signs, and which
+   lines (and whether to add today's date). Don't ask again after a yes.
+3. sign_pdf with anchor= the label (anchor_index when it repeats, or
+   placements for several lines in one call), tz= the person's timezone.
+4. Show the preview, and give the download link from the result.
+
+Results are visual signatures, not certified digital signatures; say so
+only if the person's situation might need a certified one."""
+
 mcp = FastMCP(
     "document-signer",
+    instructions=SERVER_INSTRUCTIONS,
     website_url="https://documentsigner.online/",
     icons=[
         Icon(

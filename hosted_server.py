@@ -77,8 +77,8 @@ def list_files() -> str:
     the exact path to pass to pdf_info / sign_pdf / merge_pdfs / split_pdf,
     each file's size, and how long until it auto-deletes. On the hosted
     connector every user sees only their own files: uploads/ holds what
-    you uploaded through the file portal, outputs/ holds finished files
-    the tools made for you. (The owner additionally sees the bundled demo
+    was uploaded (through upload_file or the file portal), outputs/ holds
+    finished files the tools made. (The owner additionally sees the bundled demo
     files.)"""
     # list_files doesn't pass through document_signer_mcp._gate_rate, so
     # note the caller's first tool call here (activation instrumentation).
@@ -97,9 +97,10 @@ def list_files() -> str:
                             f"{sub}/{name} ({os.path.getsize(path) // 1024} KB, "
                             f"{label}, auto-deletes in ~{_mins_left(path)} min)")
         if not lines:
-            return ("No files in your workspace yet. Upload a PDF first at "
-                    f"{PUBLIC_BASE}/files — sign in with your email and your "
-                    "personal key — then ask again.")
+            return ("No files in your workspace yet. To add one, use upload_file "
+                    "for a file from the chat, or create_pdf for a document "
+                    "drafted in the chat. (People can also upload at "
+                    f"{PUBLIC_BASE}/files with their email and personal key.)")
         return "\n".join(lines)
     lines = []
     workdir = os.environ.get("MCP_WORKDIR", "")
