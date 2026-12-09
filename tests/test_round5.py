@@ -439,14 +439,14 @@ else:
     print("SKIP - website working copy not found next to the mcp repo")
 
 # ================================================================ 8. versions
-print("== version 1.2.2 ==")
-check("server.json is 1.2.2",
-      json.load(open(os.path.join(ROOT, "server.json")))["version"] == "1.2.2")
+print("== version 1.3.0 ==")
+check("server.json is 1.3.0",
+      json.load(open(os.path.join(ROOT, "server.json")))["version"] == "1.3.0")
 for rel in ("pyproject.toml", "mcpb/pyproject.toml"):
-    check(f"{rel} is 1.2.2", 'version = "1.2.2"' in read(rel))
+    check(f"{rel} is 1.3.0", 'version = "1.3.0"' in read(rel))
     check(f"{rel} depends on pymupdf", "pymupdf==2.2" in read(rel))
 mani = json.load(open(os.path.join(ROOT, "mcpb", "manifest.json")))
-check("mcpb manifest is 1.2.2", mani["version"] == "1.2.2")
+check("mcpb manifest is 1.3.0", mani["version"] == "1.3.0")
 check("mcpb manifest lists find_signature_spots",
       "find_signature_spots" in [t["name"] for t in mani["tools"]])
 check("requirements pin pymupdf", "pymupdf==2.2" in read("requirements.txt"))

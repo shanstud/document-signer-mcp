@@ -106,7 +106,7 @@ claude mcp add document-signer -- python3 /path/to/document-signer-mcp/server.py
     "document-signer": {
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/path/to/your/pdfs:/docs", "-e", "MCP_WORKDIR=/docs",
-               "ghcr.io/shanstud/document-signer-mcp:1.2.2"]
+               "ghcr.io/shanstud/document-signer-mcp:1.3.0"]
     }
   }
 }
