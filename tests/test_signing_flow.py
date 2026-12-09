@@ -412,12 +412,14 @@ def main():
         ds.request_signature("outputs/mine.pdf", "Jo Twice", anchor="Signature:", page="1")
         check("two matching waiting requests: nothing is cancelled, both are listed",
               refused(ds.cancel_signature_request, signer_name="Jo Twice", contains="2 waiting"))
+        r = ds.cancel_signature_request(signer_name="Jo Twice", all_matching=True)
+        check("all_matching cancels every waiting match", r.startswith("Cancelled 2 signing links"), r)
     finally:
         ds.reset_user_context(tok)
     tok, _ = as_user(bob["id"])
     try:
         check("another user can't cancel your request",
-              "No open signature request" in ds.cancel_signature_request(signer_name="Jo Twice"))
+              "No open signature request" in ds.cancel_signature_request(signer_name="Sam Partner"))
     finally:
         ds.reset_user_context(tok)
     tok, _ = as_user(alice["id"])
