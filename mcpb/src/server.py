@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Document Signer MCP server — sign, fill forms, merge and split PDFs as a connector.
 
-The connector version of Document Signer (https://shanstud.github.io/document-signer/).
+The connector version of Document Signer (https://documentsigner.online/).
 Every tool runs locally against files on the machine running this server —
 nothing is uploaded to Document Signer or any third party.
 
@@ -44,10 +44,10 @@ from pypdf.generic import ArrayObject, NameObject
 
 mcp = FastMCP(
     "document-signer",
-    website_url="https://shanstud.github.io/document-signer/",
+    website_url="https://documentsigner.online/",
     icons=[
         Icon(
-            src="https://shanstud.github.io/document-signer/icon-512.png",
+            src="https://documentsigner.online/icon-512.png",
             mimeType="image/png",
             sizes=["512x512"],
         )
@@ -1785,6 +1785,256 @@ def fill_form(pdf_path: str, fields_json: str, output_path: str = "",
     return _with_download(
         f"Filled {len(converted)} field(s) in {os.path.basename(pdf_path)} "
         f"-> {output_path} ({summary}){flat_note}", output_path)
+
+
+# ---------------------------------------------------------------------------
+# Getting a document in without the file portal.
+#
+#   create_pdf   Claude passes the TEXT of a document it drafted (a consent,
+#                a letter, a short agreement); the server lays it out as a
+#                PDF, ready for sign_pdf. No file transfer at all.
+#   upload_file  Claude passes the BYTES of a file it already has (base64,
+#                in one or more parts, with a SHA-256 to prove it arrived
+#                intact). Lands in the caller's uploads/ folder, exactly
+#                where a portal upload would.
+#
+# Both obey the same hosted rules as everything else: the caller's own
+# workspace only, 20 MB per file, 50 MB per workspace, and the hourly sweep.
+# ---------------------------------------------------------------------------
+UPLOAD_EXTS = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff",
+               ".jpeg": b"\xff\xd8\xff"}
+
+
+def _uploads_dir() -> str:
+    """The caller's uploads/ folder: the user's workspace in hosted mode,
+    $MCP_WORKDIR for the owner / local HTTP mode, else the current folder."""
+    root = _CTX_BASE.get() or _WORKDIR or os.getcwd()
+    path = os.path.join(root, "uploads")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _tool_path(abs_path: str) -> str:
+    """How to refer to a file in later tool calls: relative to the caller's
+    base in hosted user mode (never reveal server paths), absolute otherwise."""
+    base = _CTX_BASE.get()
+    if base:
+        return os.path.relpath(abs_path, base)
+    return abs_path
+
+
+def _safe_upload_name(filename: str) -> str:
+    name = os.path.basename((filename or "").replace("\\", "/")).strip()
+    name = "".join(c for c in name if c.isalnum() or c in " ._-()").strip(" .")
+    ext = os.path.splitext(name)[1].lower()
+    if not name or ext not in UPLOAD_EXTS:
+        raise ValueError("The file name must end in .pdf, .png, .jpg or .jpeg "
+                         "(for example contract.pdf).")
+    return name
+
+
+@mcp.tool(title="Upload file", annotations=_annotations("Upload file", read_only=False))
+def upload_file(filename: str, content_base64: str, part: int = 1, last: bool = True,
+                sha256: str = "") -> str:
+    """Put a PDF, PNG or JPG into your uploads/ folder straight from the chat,
+    so you don't need the file portal. Then sign it with sign_pdf.
+
+    filename:        e.g. "consent.pdf" — .pdf, .png, .jpg or .jpeg
+    content_base64:  the file's bytes, base64-encoded
+    part / last:     for a large file, send it in parts: part=1, 2, 3 … in
+                     order, with last=true on the final part. A small file is
+                     one call with the defaults (part=1, last=true). Each
+                     part must be valid base64 on its own: base64-encode each
+                     piece of bytes separately, or cut the base64 text at
+                     multiples of 4 characters.
+    sha256:          optional but recommended: the SHA-256 (hex) of the WHOLE
+                     file. Checked when the last part arrives; on a mismatch
+                     the upload is discarded and nothing is kept.
+
+    Limits on the hosted service: 20 MB per file, 50 MB per workspace, and
+    uploads are deleted automatically one hour after they are created. An
+    existing file with the same name is never overwritten."""
+    import base64
+    import binascii
+    _gate_rate()
+    name = _safe_upload_name(filename)
+    if part < 1:
+        raise ValueError("part starts at 1.")
+    try:
+        chunk = base64.b64decode("".join((content_base64 or "").split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("content_base64 is not valid base64 — send the file's bytes "
+                         "base64-encoded, with nothing else in the string.")
+    if not chunk:
+        raise ValueError("content_base64 is empty.")
+    folder = _uploads_dir()
+    final = os.path.join(folder, name)
+    partial = final + ".part"
+    _within_workdir(final)
+    if os.path.exists(final):
+        raise ValueError(f"{_tool_path(final)} already exists and will not be overwritten "
+                         f"— pick a new file name.")
+    if part == 1:
+        if os.path.exists(partial):
+            os.remove(partial)
+    elif not os.path.exists(partial):
+        raise ValueError(f"Part {part} arrived but there is no upload in progress for "
+                         f"{name} — start again with part=1.")
+    so_far = os.path.getsize(partial) if os.path.exists(partial) else 0
+    if so_far + len(chunk) > MAX_FILE_BYTES:
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise ValueError("That file is larger than the 20 MB limit per file — "
+                         "split or compress it first.")
+    _gate_storage(len(chunk))
+    with open(partial, "ab") as f:
+        f.write(chunk)
+    if not last:
+        return (f"Received part {part} of {name} ({so_far + len(chunk)} bytes so far). "
+                f"Send part {part + 1}, with last=true on the final part.")
+    with open(partial, "rb") as f:
+        data = f.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if sha256 and sha256.strip().lower() != digest:
+        os.remove(partial)
+        raise ValueError(f"The file arrived damaged: its SHA-256 is {digest}, not the "
+                         f"{sha256.strip()} you sent. Nothing was kept — upload it again.")
+    magic = UPLOAD_EXTS[os.path.splitext(name)[1].lower()]
+    if not data.startswith(magic):
+        os.remove(partial)
+        raise ValueError(f"{name} doesn't look like a real "
+                         f"{os.path.splitext(name)[1][1:].upper()} file — nothing was kept.")
+    os.replace(partial, final)
+    extra = ""
+    if name.lower().endswith(".pdf"):
+        try:
+            pages = len(_open_reader(final).pages)
+            extra = f", {pages} page{'s' if pages != 1 else ''}"
+        except Exception:
+            os.remove(final)
+            raise ValueError(f"{name} could not be opened as a PDF — nothing was kept.")
+    return (f"Uploaded {_tool_path(final)} ({len(data)} bytes{extra}, SHA-256 {digest}). "
+            f"Use this path with sign_pdf, pdf_info or find_signature_spots. "
+            f"Hosted uploads are deleted automatically after one hour.")
+
+
+def _inline_markup(text: str) -> str:
+    """Escape text for a reportlab Paragraph, keeping **bold** spans."""
+    from xml.sax.saxutils import escape
+    parts = escape(text).split("**")
+    return "".join(f"<b>{p}</b>" if i % 2 else p for i, p in enumerate(parts))
+
+
+@mcp.tool(title="Create PDF", annotations=_annotations("Create PDF", read_only=False))
+def create_pdf(text: str, output_path: str, title: str = "", paper: str = "letter") -> str:
+    """Turn the text of a document into a clean PDF, ready to sign — for a
+    document drafted in the chat (a consent, letter, short agreement), with
+    no upload needed. Then call sign_pdf on the result.
+
+    text:         the document, in plain text with light markdown:
+                  "# Heading" / "## Subheading", "1. item" numbered lists,
+                  "- item" bullets, **bold**, and a blank line between
+                  paragraphs. Keep signature labels on their own lines, e.g.
+                  "Signature: ______________" and "Date: __________", so
+                  sign_pdf can find them with anchor="Signature:".
+    output_path:  e.g. "consent.pdf" — a bare name lands in your outputs/
+    title:        optional document title for the PDF's metadata
+    paper:        "letter" (default) or "a4"
+    """
+    from reportlab.lib.enums import TA_LEFT
+    from reportlab.lib.pagesizes import A4, LETTER
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import ListFlowable, ListItem, Paragraph, SimpleDocTemplate, Spacer
+    _gate_rate()
+    if not (text or "").strip():
+        raise ValueError("text is empty — pass the document's text.")
+    if len(text) > 200_000:
+        raise ValueError("That text is too long for one PDF (200,000 characters max).")
+    if not output_path:
+        raise ValueError("Give an output_path, e.g. consent.pdf.")
+    if not output_path.lower().endswith(".pdf"):
+        output_path += ".pdf"
+    output_path = _resolve_output(output_path)
+    _within_workdir(output_path)
+    if os.path.exists(output_path):
+        raise ValueError(f"Output file already exists and will not be overwritten: "
+                         f"{output_path} — pick a new output name.")
+    _gate_storage(len(text.encode()) * 2)
+
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("ds_body", parent=styles["BodyText"], fontName="Helvetica",
+                          fontSize=11, leading=15, alignment=TA_LEFT, spaceAfter=8)
+    h1 = ParagraphStyle("ds_h1", parent=body, fontName="Helvetica-Bold", fontSize=15,
+                        leading=19, spaceAfter=6)
+    h2 = ParagraphStyle("ds_h2", parent=body, fontName="Helvetica-Bold", fontSize=12.5,
+                        leading=16, spaceBefore=6, spaceAfter=6)
+
+    flow, items, kind = [], [], None
+
+    def flush_list():
+        nonlocal items, kind
+        if items:
+            flow.append(ListFlowable(
+                [ListItem(Paragraph(_inline_markup(t), body), leftIndent=18) for t in items],
+                bulletType="1" if kind == "ol" else "bullet", start=1,
+                leftIndent=18, bulletFontName="Helvetica", bulletFontSize=11))
+            flow.append(Spacer(1, 4))
+        items, kind = [], None
+
+    import re as _re
+    para: list = []
+
+    def flush_para():
+        nonlocal para
+        if para:
+            flow.append(Paragraph(_inline_markup(" ".join(para)), body))
+        para = []
+
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        line = raw.rstrip()
+        stripped = line.strip()
+        ol = _re.match(r"^\d+[.)]\s+(.*)$", stripped)
+        ul = _re.match(r"^[-*•]\s+(.*)$", stripped)
+        if not stripped:
+            flush_para()
+            flush_list()
+        elif stripped.startswith("# "):
+            flush_para(); flush_list()
+            flow.append(Paragraph(_inline_markup(stripped[2:].strip()), h1))
+        elif stripped.startswith("## ") or stripped.startswith("### "):
+            flush_para(); flush_list()
+            flow.append(Paragraph(_inline_markup(stripped.lstrip("#").strip()), h2))
+        elif ol or ul:
+            flush_para()
+            want = "ol" if ol else "ul"
+            if kind and kind != want:
+                flush_list()
+            kind = want
+            items.append((ol or ul).group(1))
+        elif items and raw.startswith(("  ", "\t")):
+            items[-1] += " " + stripped  # continuation of a list item
+        elif _re.match(r"^[A-Za-z][\w ./()'-]{0,40}:\s*_{3,}", stripped):
+            # A signature / date line keeps its own line so it stays an anchor.
+            flush_para(); flush_list()
+            flow.append(Paragraph(_inline_markup(stripped), body))
+        else:
+            flush_list()
+            para.append(stripped)
+    flush_para()
+    flush_list()
+
+    size = A4 if (paper or "").lower() == "a4" else LETTER
+    doc = SimpleDocTemplate(output_path, pagesize=size, leftMargin=inch, rightMargin=inch,
+                            topMargin=inch, bottomMargin=inch, title=title or "",
+                            author="Document Signer")
+    doc.build(flow)
+    pages = len(PdfReader(output_path).pages)
+    _gate_pages(pages)
+    return _with_download(
+        f"Created {_tool_path(output_path)} ({pages} page{'s' if pages != 1 else ''}). "
+        f"Sign it with sign_pdf — use the signature labels in the text as anchors, "
+        f"e.g. anchor=\"Signature:\".", output_path)
 
 
 def main():

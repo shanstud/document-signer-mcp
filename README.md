@@ -43,6 +43,8 @@ One honest qualification for the local mode: PDF processing happens on your mach
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
+| `create_pdf` | Turns the text of a document drafted in the chat (a consent, letter, short agreement) into a clean PDF, ready for `sign_pdf` — no upload needed. Light markdown: `#` headings, numbered and bulleted lists, `**bold**`; signature lines like `Signature: ____` stay on their own line so they work as anchors. A bare output name lands in your `outputs/`. |
+| `upload_file` | Puts a PDF, PNG or JPG into your `uploads/` folder straight from the chat, as base64 — one call for a small file, or `part=1, 2, …` with `last=true` for a large one. Pass the file's `sha256` and a damaged upload is discarded rather than kept. Same limits as the portal (20 MB per file, deleted after 1 hour); never overwrites an existing file. |
 | `list_files` | Lists the files in the user's hosted workspace. |
 
 **Safety built in:** the `sign_pdf` tool instructs the assistant to confirm the document, the signer and the placement with you before signing, and refuses to overwrite the original file. Encrypted PDFs are not supported.

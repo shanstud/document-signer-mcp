@@ -68,6 +68,14 @@
     {
       "name": "find_signature_spots",
       "description": "Scan a PDF for candidate signing spots (Signature, Sign here, Initials, Date:, Name:) with page numbers and bounding boxes"
+    },
+    {
+      "description": "Turn the text of a document drafted in the chat into a PDF, ready to sign",
+      "name": "create_pdf"
+    },
+    {
+      "description": "Put a PDF, PNG or JPG into your uploads folder straight from the chat",
+      "name": "upload_file"
     }
   ],
   "version": "1.2.2"

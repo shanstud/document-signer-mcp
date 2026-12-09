@@ -47,6 +47,8 @@ EXPECTED = {
     "fill_form": ("Fill form", WRITE),
     "merge_pdfs": ("Merge PDFs", WRITE),
     "split_pdf": ("Split PDF", WRITE),
+    "upload_file": ("Upload file", WRITE),
+    "create_pdf": ("Create PDF", WRITE),
 }
 
 
