@@ -355,6 +355,86 @@ def main():
     check("the typed-name font text is not used for a drawn signature",
           "Dana Drawer" not in reader3.pages[0].extract_text())
 
+    # ---------------- undo a signature, cancel a link, signature blocks ----------------
+    cap_keep, ds.MAX_OPEN_REQUESTS = ds.MAX_OPEN_REQUESTS, 100  # this part makes many requests
+    tok, root_a = as_user(alice["id"])
+    try:
+        block_doc = ("# Blocks\n\n" + "Filler paragraph that takes up room on the page. " * 60 + "\n\n"
+                     "**Pat One**, Member\n\nSignature: ______________________________\n\n"
+                     "Date: ____________________\n\n**Pat Two**, Manager\n\n"
+                     "Signature: ______________________________\n\nDate: ____________________\n")
+        ds.create_pdf(block_doc * 2, "blocks.pdf")
+        import pymupdf
+        with pymupdf.open(os.path.join(root_a, "outputs", "blocks.pdf")) as bd:
+            ok_blocks = True
+            for pg in bd:
+                t = [ln for ln in pg.get_text().splitlines() if ln.strip()]
+                if t and (t[0].startswith("Signature:") or t[0].startswith("Date:")):
+                    ok_blocks = False
+            check("a page never starts with a signature or date line cut off from its name",
+                  ok_blocks)
+        ds.create_pdf(DOC, "undo.pdf")
+        ds.sign_pdf("outputs/undo.pdf", "undo-wrong.pdf", name="Alice Owner",
+                    anchor="Signature:", page="1", add_summary_page=False)
+        r = ds.undo_signature("outputs/undo-wrong.pdf")
+        check("undo takes the signature off by going back to the earlier copy",
+              "Signature removed" in r and "undo.pdf" in r
+              and not os.path.exists(os.path.join(root_a, "outputs", "undo-wrong.pdf"))
+              and os.path.isfile(os.path.join(root_a, "outputs", "undo.pdf")), r[:160])
+        ds.sign_pdf("outputs/undo.pdf", "step-a.pdf", name="Alice Owner", anchor="By:", page="1",
+                    add_summary_page=False)
+        ds.sign_pdf("outputs/step-a.pdf", "step-b.pdf", name="Alice Owner",
+                    anchor="Signature:", page="1", add_summary_page=False)
+        r = ds.undo_signature("outputs/step-b.pdf")
+        check("undo goes back one signing at a time", "step-a.pdf" in r, r[:120])
+        check("undo on a file that wasn't signed here explains itself",
+              refused(ds.undo_signature, "outputs/undo.pdf", contains="no earlier copy"))
+        os.remove(os.path.join(root_a, "outputs", "undo.pdf"))
+        r_before = ds.sign_pdf("outputs/step-a.pdf", "step-c.pdf", name="Alice Owner",
+                               anchor="Signature:", page="1", add_summary_page=False)
+        os.remove(os.path.join(root_a, "outputs", "step-a.pdf"))
+        check("undo when the earlier copy is gone says so and deletes nothing",
+              refused(ds.undo_signature, "outputs/step-c.pdf", contains="already been deleted")
+              and os.path.isfile(os.path.join(root_a, "outputs", "step-c.pdf")))
+        ds.create_pdf(DOC, "cancelme.pdf")
+        out_c = ds.request_signature("outputs/cancelme.pdf", "Casey Wrong", anchor="Signature:", page="1")
+        token_c = re.search(r"/sign/([0-9a-f]{64})", out_c).group(1)
+        check("cancel needs to know which request", refused(ds.cancel_signature_request))
+        r = ds.cancel_signature_request(signer_name="casey")
+        check("cancel stops the link and deletes the request",
+              "Cancelled" in r and not ds.request_dir_for_token(token_c), r)
+        gone = client.get(f"/sign/{token_c}")
+        check("a cancelled link says it may have been cancelled",
+              gone.status_code == 404 and "cancelled" in html.unescape(gone.text))
+        check("cancelling a signed request is refused politely",
+              "already signed" in ds.cancel_signature_request(signer_name="Sam Partner"))
+        two_c = ds.request_signature("outputs/mine.pdf", "Jo Twice", anchor="Signature:", page="1")
+        ds.request_signature("outputs/mine.pdf", "Jo Twice", anchor="Signature:", page="1")
+        check("two matching waiting requests: nothing is cancelled, both are listed",
+              refused(ds.cancel_signature_request, signer_name="Jo Twice", contains="2 waiting"))
+    finally:
+        ds.reset_user_context(tok)
+    tok, _ = as_user(bob["id"])
+    try:
+        check("another user can't cancel your request",
+              "No open signature request" in ds.cancel_signature_request(signer_name="Jo Twice"))
+    finally:
+        ds.reset_user_context(tok)
+    tok, _ = as_user(alice["id"])
+    try:
+        multi = ds.request_signature(
+            "outputs/twolines.pdf", "Pat Two",
+            placements=json.dumps([{"page": 1, "anchor": "Signature:", "anchor_index": 1},
+                                   {"page": 1, "anchor": "Signature:", "anchor_index": 2}]))
+    finally:
+        ds.reset_user_context(tok)
+    mpage = html.unescape(client.get("/sign/" + re.search(r"/sign/([0-9a-f]{64})", multi).group(1)).text)
+    ds.MAX_OPEN_REQUESTS = cap_keep
+    check("the signing page counts repeated lines instead of repeating itself",
+          "(2 places)" in mpage and mpage.count("Your signature goes beside") == 1
+          and " and beside" not in mpage,
+          re.findall(r"Your signature goes[^.]*", mpage)[:1])
+
     # ---------------- bad and expired links ----------------
     check("unknown link gets a friendly page",
           client.get("/sign/" + "0" * 64).status_code == 404)
@@ -370,7 +450,10 @@ def main():
     try:
         made = 0
         for _ in range(ds.MAX_OPEN_REQUESTS):
-            ds.request_signature("outputs/consent.pdf", "Sam", anchor="Signature:", page="1")
+            try:
+                ds.request_signature("outputs/consent.pdf", "Sam", anchor="Signature:", page="1")
+            except ValueError:
+                break  # earlier parts of this test left some requests open
             made += 1
         check("open requests are capped",
               refused(ds.request_signature, "outputs/consent.pdf", "Sam", anchor="Signature:",

@@ -88,6 +88,14 @@
     {
       "description": "See who has signed your requests and get the signed copies",
       "name": "signature_requests"
+    },
+    {
+      "description": "Take off a signature placed by mistake (goes back to the copy from before)",
+      "name": "undo_signature"
+    },
+    {
+      "description": "Cancel a signing link sent by mistake",
+      "name": "cancel_signature_request"
     }
   ],
   "version": "1.3.0"

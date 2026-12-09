@@ -641,8 +641,8 @@ def _request_or_page(token: str):
     if not folder:
         return None, None, _sign_message_page(
             "This signing link isn't valid",
-            "It may have expired (links last 72 hours) or been mistyped. "
-            "Ask the person who sent it for a new one.", 404)
+            "It may have expired (links last 72 hours), been cancelled by the sender, "
+            "or been mistyped. Ask the person who sent it for a new one.", 404)
     data = dsm.load_request(folder)
     if dsm.request_expired(data):
         return None, None, _sign_message_page(
@@ -687,11 +687,14 @@ async def sign_page(request: Request):
     error = request.query_params.get("e", "")
     err_html = f'<p class="err">{html.escape(error)}</p>' if error else ""
     hours = max(1, int((float(data["expires"]) - time.time()) / 3600))
-    spots = []
+    spots, counts = [], {}
     for item in data.get("placements", []):
-        pg = str(item.get("page", "last"))
+        key = (str(item.get("anchor", "")), str(item.get("page", "last")))
+        counts[key] = counts.get(key, 0) + 1
+    for (anchor, pg), count in counts.items():
         where_pg = "the last page" if pg == "last" else f"page {html.escape(pg)}"
-        spots.append(f'beside “<b>{html.escape(item.get("anchor", ""))}</b>” on {where_pg}')
+        times = f" ({count} places)" if count > 1 else ""
+        spots.append(f'beside “<b>{html.escape(anchor)}</b>” on {where_pg}{times}')
     where = (f'<p class="small" style="margin:0 0 .8rem">Your signature goes '
              f'{" and ".join(spots)}{", with today’s date" if data.get("add_date", True) else ""}.</p>'
              if spots else "")

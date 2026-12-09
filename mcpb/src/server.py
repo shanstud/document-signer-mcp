@@ -64,6 +64,9 @@ Signing for the person:
    key); output_path can be left empty.
 4. Show the preview and give the download link.
 If they'd like to sign the same way every time, offer save_my_signature.
+Signed the wrong line or the wrong document? undo_signature takes it off
+(it goes back to the copy from before). A signing link sent by mistake:
+cancel_signature_request.
 
 Someone else needs to sign (a partner, client, landlord):
 - Sign the person's own lines first, then request_signature on the signed
@@ -88,7 +91,7 @@ mcp = FastMCP(
 )
 
 
-def _annotations(title: str, *, read_only: bool) -> ToolAnnotations:
+def _annotations(title: str, *, read_only: bool, destructive: bool = False) -> ToolAnnotations:
     """Directory-grade tool annotations, kept truthful to what the code
     does. The read-only tools only ever read the PDFs they are pointed
     at — nothing is written anywhere — so they are read-only,
@@ -103,8 +106,10 @@ def _annotations(title: str, *, read_only: bool) -> ToolAnnotations:
         return ToolAnnotations(title=title, readOnlyHint=True,
                                destructiveHint=False, idempotentHint=True,
                                openWorldHint=False)
+    # undo_signature and cancel_signature_request delete something (the
+    # mistaken signed copy; a waiting request), so they say so.
     return ToolAnnotations(title=title, readOnlyHint=False,
-                           destructiveHint=False, idempotentHint=False,
+                           destructiveHint=destructive, idempotentHint=False,
                            openWorldHint=False)
 
 
@@ -1564,6 +1569,14 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         pg.merge_page(_render_overlay(pw, ph, ops))
 
     summary_note = ""
+    # Remember which file this signed copy was made from (as a path relative
+    # to the signed copy, never a server folder), so undo_signature can take
+    # a signature off by going back to it.
+    try:
+        writer.add_metadata({SIGNED_FROM_KEY: os.path.relpath(
+            os.path.realpath(input_path), os.path.dirname(os.path.realpath(output_path)))})
+    except Exception:
+        pass
     if add_summary_page:
         # Serialize the signed document first: its hash goes ON the summary
         # page, so the hash is necessarily computed before that page is
@@ -2175,11 +2188,13 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
                           fontSize=11, leading=15, alignment=TA_LEFT, spaceAfter=8)
     h1 = ParagraphStyle("ds_h1", parent=body, fontName="Helvetica-Bold", fontSize=15,
                         leading=19, spaceAfter=6)
-    sign_line = ParagraphStyle("ds_sign", parent=body, spaceBefore=26)
+    sign_line = ParagraphStyle("ds_sign", parent=body, spaceBefore=20)
+    block_name = ParagraphStyle("ds_block_name", parent=body, spaceBefore=12, spaceAfter=0)
     h2 = ParagraphStyle("ds_h2", parent=body, fontName="Helvetica-Bold", fontSize=12.5,
                         leading=16, spaceBefore=6, spaceAfter=6)
 
     flow, items, kind, start_no = [], [], None, 1
+    block_ids: set = set()  # signature-block lines (signature, Name/Title/Date)
 
     def flush_list():
         nonlocal items, kind, start_no
@@ -2246,13 +2261,33 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
             items.append(ol.group(2) if ol else ul.group(1))
         elif items and raw.startswith(("  ", "\t")):
             items[-1] += " " + stripped  # continuation of a list item
-        elif _re.match(r"^[^\W\d_][\w ./()'-]{0,40}:\s*_{3,}", stripped):
+        elif _re.match(r"^[^\W\d_][\w ./()'-]{0,40}:\s*_{3,}", stripped) or (
+                block_ids and flow and id(flow[-1]) in block_ids and not para
+                and _re.match(r"^(name|title|printed name|date)\s*:", stripped, _re.I)):
             # A signature / date line keeps its own line so it stays an
             # anchor; a line someone signs on gets room above it for the ink.
+            # A signature block — the name above it, the signature line and
+            # the Name/Title/Date lines under it — is kept on one page, so a
+            # page break never leaves a signature line without its name.
             flush_para(); flush_list()
             label = stripped.split(":", 1)[0].strip().lower()
-            style = body if label in ("date", "name", "title", "printed name") else sign_line
-            flow.append(Paragraph(_inline_markup(stripped), style))
+            meta = label in ("date", "name", "title", "printed name")
+            f = Paragraph(_inline_markup(stripped), body if meta else sign_line)
+            if meta:
+                if flow and id(flow[-1]) in block_ids:
+                    flow[-1].keepWithNext = True
+            else:
+                back = 0
+                for prev in reversed(flow):
+                    if (back >= 2 or id(prev) in block_ids or not isinstance(prev, Paragraph)
+                            or len(prev.getPlainText()) > 70):
+                        break
+                    prev.keepWithNext = True
+                    if back == 0:
+                        prev.style = block_name  # the signer's name, close to its line
+                    back += 1
+            flow.append(f)
+            block_ids.add(id(f))
         else:
             flush_list()
             para.append(stripped)
@@ -2732,6 +2767,117 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
             f"deleted. It can't be shown again, so if it's lost, just make a new request. "
             f"Anyone with the link can sign, so send it only to {signer_name}. Ask "
             f"\"has {first} signed?\" any time to get the signed copy.")
+
+
+SIGNED_FROM_KEY = "/DocumentSignerSignedFrom"
+
+
+@mcp.tool(title="Undo signature", annotations=_annotations("Undo signature", read_only=False,
+                                                                 destructive=True))
+def undo_signature(signed_path: str) -> str:
+    """Take a signature off: for a signature placed by mistake (wrong line,
+    wrong document, wrong name). Gives back the copy from just before that
+    signing and deletes the mistaken signed copy. Nothing else changes: the
+    original file is never touched, so this is always safe.
+
+    signed_path: the signed copy sign_pdf made, e.g. outputs/consent-signed.pdf
+
+    Undo goes back one signing at a time. It works while the earlier copy is
+    still in the workspace (hosted: uploads and outputs are kept for an
+    hour). If you already sent a signing link for the mistaken copy, cancel
+    it too with cancel_signature_request — and only signatures you placed
+    yourself can be undone this way: a signature someone else gave through a
+    signing link is never removed; cancel and send a fresh copy instead."""
+    _gate_rate()
+    path = _resolve(signed_path)
+    if not os.path.isfile(path):
+        raise ValueError(f"File not found: {_shown(signed_path)}")
+    _within_workdir(path)
+    try:
+        meta = PdfReader(path).metadata or {}
+        rel = meta.get(SIGNED_FROM_KEY)
+    except Exception:
+        rel = None
+    if not rel:
+        raise ValueError(f"{os.path.basename(path)} wasn't signed by Document Signer (or was "
+                         f"signed before undo existed), so there's no earlier copy to go back to. "
+                         f"Sign the original again instead.")
+    source = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(path)), str(rel)))
+    try:
+        _within_workdir(source)
+    except ValueError:
+        raise ValueError("The copy this was made from isn't in your workspace any more. "
+                         "Sign the original again instead.")
+    if os.path.realpath(source) == os.path.realpath(path):
+        raise ValueError("Nothing to undo.")
+    if not os.path.isfile(source):
+        raise ValueError(f"The copy from before this signing ({os.path.basename(source)}) has "
+                         f"already been deleted (files are kept for an hour), so it can't be "
+                         f"restored automatically. Upload or create the document again and "
+                         f"sign the right line.")
+    os.remove(path)
+    msg = (f"Signature removed: deleted {os.path.basename(path)}. The copy from before that "
+           f"signing is {_shown(source)} — sign it again on the right line, or use it as it is.")
+    return _with_download(msg, source)
+
+
+@mcp.tool(title="Cancel a signature request",
+          annotations=_annotations("Cancel a signature request", read_only=False,
+                                   destructive=True))
+def cancel_signature_request(document: str = "", signer_name: str = "") -> str:
+    """Cancel a signing link you sent: the link stops working at once and the
+    request and its files are deleted. For a link sent to the wrong person,
+    for the wrong document, or before you change the document.
+
+    document / signer_name: which request (as signature_requests lists them).
+    Give at least one; if more than one waiting request matches, nothing is
+    cancelled and the matches are listed. A request that is already signed
+    can't be cancelled — the signed copy stays until it expires."""
+    _gate_rate()
+    root = _requests_root()
+    me = current_user_id() or "owner"
+    doc_q = " ".join((document or "").split()).lower()
+    who_q = " ".join((signer_name or "").split()).lower()
+    if not doc_q and not who_q:
+        raise ValueError("Which request? Give the document name or the signer's name "
+                         "(signature_requests lists them).")
+    matches = []
+    if root:
+        for rid in os.listdir(root):
+            folder = os.path.join(root, rid)
+            try:
+                data = load_request(folder)
+            except (OSError, ValueError):
+                continue
+            if data.get("owner") != me or request_expired(data):
+                continue
+            if doc_q and doc_q not in str(data.get("document", "")).lower():
+                continue
+            if who_q and who_q not in str(data.get("signer", "")).lower():
+                continue
+            matches.append((data.get("created", 0), folder, data))
+    waiting = [m for m in matches if m[2].get("status") != "signed"]
+    if not waiting:
+        if matches:
+            return ("That request is already signed, so there's nothing to cancel — "
+                    "signature_requests has the signed copy.")
+        return "No open signature request matches that."
+    if len(waiting) > 1:
+        listing = "\n".join(f"  - {d['document']} — waiting for {d['signer']}"
+                             for _, _, d in sorted(waiting, reverse=True))
+        raise ValueError(f"{len(waiting)} waiting requests match — say which one "
+                         f"(document and signer):\n{listing}")
+    _, folder, data = waiting[0]
+    with _requests_lock:
+        lock = os.path.join(folder, "signing.lock")
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+        except FileExistsError:
+            raise ValueError("They're signing it right now — check signature_requests in a moment.")
+        shutil.rmtree(folder, ignore_errors=True)
+    return (f"Cancelled: the signing link for {data['document']} (sent to {data['signer']}) "
+            f"no longer works, and the request was deleted.")
 
 
 @mcp.tool(title="Signature requests", annotations=_annotations("Signature requests", read_only=True))

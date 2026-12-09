@@ -39,6 +39,8 @@ READ = dict(readOnlyHint=True, destructiveHint=False,
             idempotentHint=True, openWorldHint=False)
 WRITE = dict(readOnlyHint=False, destructiveHint=False,
              idempotentHint=False, openWorldHint=False)
+DESTRUCTIVE = dict(readOnlyHint=False, destructiveHint=True,
+                   idempotentHint=False, openWorldHint=False)
 EXPECTED = {
     "pdf_info": ("PDF info", READ),
     "find_signature_spots": ("Find signature spots", READ),
@@ -52,6 +54,8 @@ EXPECTED = {
     "save_my_signature": ("Save my signature", WRITE),
     "request_signature": ("Request a signature", WRITE),
     "signature_requests": ("Signature requests", READ),
+    "undo_signature": ("Undo signature", DESTRUCTIVE),
+    "cancel_signature_request": ("Cancel a signature request", DESTRUCTIVE),
 }
 
 
