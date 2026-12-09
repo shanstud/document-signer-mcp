@@ -84,6 +84,10 @@ Date: ____________________
 """
 
 
+def WORK_ROOT_OF(user):
+    return users.ensure_user_dirs(user["id"])
+
+
 def as_user(user_id):
     root = users.ensure_user_dirs(user_id)
     return ds.set_user_context(user_id, root, root), root
@@ -259,6 +263,30 @@ def main():
     check("only one of two simultaneous signers signs",
           final.get("status") == "signed" and sum(1 for r in results if r == final["signed_name"]) >= 1
           and len({r for r in results if not r.startswith("refused")}) == 1, str(results))
+
+    # ---------------- several lines, each with its own Date line ----------------
+    tok, _ = as_user(alice["id"])
+    try:
+        two_doc = ("# Two lines\n\nAs Member\n\nSignature: ______________________________\n\n"
+                   "Date: ____________________\n\nAs Manager\n\n"
+                   "Signature: ______________________________\n\nDate: ____________________\n")
+        ds.create_pdf(two_doc, "twolines.pdf")
+        res = text_of(ds.sign_pdf("outputs/twolines.pdf", "twolines-signed.pdf", name="Pat Two",
+                                  placements=json.dumps([{"page": 1, "anchor": "Signature:", "anchor_index": 1},
+                                                         {"page": 1, "anchor": "Signature:", "anchor_index": 2}]),
+                                  add_date=True, tz="UTC", add_summary_page=False))
+        check("with several lines, each date goes beside its own Date: line",
+              'beside "Date:"' in res, res[-200:])
+        import pymupdf
+        with pymupdf.open(os.path.join(WORK_ROOT_OF(alice), "outputs", "twolines-signed.pdf")) as d2:
+            pg = d2[0]
+            dates = pg.search_for(time.strftime("%B", time.gmtime()))
+            labels = pg.search_for("Date:")
+            beside = sum(1 for lab in labels for d in dates
+                         if abs(d.y1 - lab.y1) < 4 and d.x0 > lab.x1)
+            check("both Date: lines got a date", beside == 2, f"dates={len(dates)} beside={beside}")
+    finally:
+        ds.reset_user_context(tok)
 
     # ---------------- a drawn signature ----------------
     import io
