@@ -982,13 +982,14 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 leave at -1 to use `position`
       add_date: also stamp today's date. Placement is automatic: when
                 the signing page has a "Date:" label that can be chosen
-                unambiguously (one on the signature's own line wins),
-                the date is stamped beside it; when no label can be
+                unambiguously (one on the signature's own line wins, else
+                the one just below it), the date is stamped beside it —
+                with placements, each signature gets its own Date line; when no label can be
                 chosen — none on the page, several ambiguous ones, or
                 one the date would not fit beside — the date goes under
                 the signature instead and the result text says why.
-                Explicit x/y placement or `placements` mode keeps the
-                date under the signature.
+                Explicit x/y placement keeps the date under the
+                signature.
       date_anchor: label text for the DATE, e.g. "Date:" — the explicit
                 form of the automatic placement above. When given, the
                 date is stamped beside that label (on the signing page)
@@ -1348,54 +1349,77 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                          f"{pidx + 1}: {date_str} (timezone {tz}).")
             date_where = f'beside "{date_anchor}"'
             placed = True
-        elif not placements and len(jobs) == 1 and x < 0 and y < 0:
-            # Automatic "Date:" placement (round 5b).
-            job = jobs[0]
-            pidx = job["page_idx"]
-            dmatches = _find_anchor_matches(reader.pages[pidx], "Date:")
-            dchosen = None
-            if len(dmatches) == 1:
-                dchosen = dmatches[0]
-            elif dmatches:
-                # Prefer the label on the signature's own line/row: its
-                # baseline inside the signature stamp's vertical span.
-                lo = job["py"] - 10
-                hi = job["py"] + job["h"] + 10
-                on_row = [m for m in dmatches
-                          if lo <= m["baseline_y"] <= hi]
-                # Else the "Date:" line just below the signature line (the
-                # usual "Signature: ___ / Date: ___" pair), when one is
-                # clearly closest.
-                below = []
-                if job.get("anchor_baseline") is not None:
-                    base_y = job["anchor_baseline"]
-                    below = sorted((base_y - m["baseline_y"], i)
-                                   for i, m in enumerate(dmatches)
-                                   if 0 < base_y - m["baseline_y"] <= 40)
-                if len(on_row) == 1:
-                    dchosen = on_row[0]
-                elif not on_row and below and (
-                        len(below) == 1 or below[1][0] - below[0][0] > 8):
-                    dchosen = dmatches[below[0][1]]
-                else:
-                    auto_skip = (
-                        f'{len(dmatches)} "Date:" labels appear on page '
-                        f"{pidx + 1} and none could be chosen "
-                        f"unambiguously (refusing to guess)")
-            if dchosen is not None:
-                dop = _beside_op(pidx, dchosen)
-                if dop is not None:
-                    date_ops.append(dop)
-                    date_note = (
-                        f'Date stamped beside "Date:" on page {pidx + 1} '
-                        f"(label found automatically): {date_str} "
-                        f"(timezone {tz}).")
-                    date_where = 'beside "Date:" (found automatically)'
-                    placed = True
-                else:
-                    auto_skip = (
-                        f'the date does not fit beside the "Date:" label '
-                        f"on page {pidx + 1}")
+        elif x < 0 and y < 0:
+            # Automatic "Date:" placement (round 5b), for each signature:
+            # the label on its own line/row, else the "Date:" line just
+            # below it. With several signatures (placements), each gets its
+            # own label; one that can't be chosen gets the date under it.
+            used = set()
+            beside_jobs = []
+            for job in jobs:
+                pidx = job["page_idx"]
+                dmatches = _find_anchor_matches(reader.pages[pidx], "Date:")
+                free = [(i, m) for i, m in enumerate(dmatches) if (pidx, i) not in used]
+                dchosen = None
+                why = ""
+                if len(jobs) == 1 and len(dmatches) == 1:
+                    dchosen = (0, dmatches[0])
+                elif free:
+                    lo = job["py"] - 10
+                    hi = job["py"] + job["h"] + 10
+                    on_row = [(i, m) for i, m in free if lo <= m["baseline_y"] <= hi]
+                    below = []
+                    if job.get("anchor_baseline") is not None:
+                        base_y = job["anchor_baseline"]
+                        below = sorted((base_y - m["baseline_y"], i, m) for i, m in free
+                                       if 0 < base_y - m["baseline_y"] <= 40)
+                    if len(on_row) == 1:
+                        dchosen = on_row[0]
+                    elif not on_row and below and (
+                            len(below) == 1 or below[1][0] - below[0][0] > 8):
+                        dchosen = (below[0][1], below[0][2])
+                    else:
+                        why = (f'{len(dmatches)} "Date:" labels appear on page '
+                               f"{pidx + 1} and none could be chosen "
+                               f"unambiguously (refusing to guess)")
+                if dchosen is None:
+                    if why:
+                        auto_skip = why
+                    continue
+                dop = _beside_op(pidx, dchosen[1])
+                if dop is None:
+                    auto_skip = (f'the date does not fit beside the "Date:" label '
+                                 f"on page {pidx + 1}")
+                    continue
+                used.add((pidx, dchosen[0]))
+                date_ops.append(dop)
+                beside_jobs.append(job)
+            if beside_jobs and len(beside_jobs) == len(jobs):
+                pages_txt = ", ".join(sorted({str(j["page_idx"] + 1) for j in beside_jobs},
+                                             key=int))
+                where = "page" + ("s " if "," in pages_txt else " ") + pages_txt
+                date_note = (
+                    f'Date stamped beside "Date:" on {where} '
+                    f"(label found automatically): {date_str} "
+                    f"(timezone {tz}).")
+                date_where = 'beside "Date:" (found automatically)'
+                placed = True
+            elif beside_jobs:
+                # Some signatures found their Date line, some didn't: date
+                # the rest under their signature rather than leave them bare.
+                for job in jobs:
+                    if job in beside_jobs:
+                        continue
+                    date_ops.append({"kind": "text", "x": job["px"] + 4,
+                                     "y": max(2.0, job["py"] - 14),
+                                     "text": date_str, "font": "Helvetica",
+                                     "size": 10, "color": "#333333",
+                                     "page": job["page_idx"]})
+                date_note = (f'Date stamped beside "Date:" where a label was found '
+                             f"and under the other signatures: {date_str} "
+                             f"(timezone {tz}).")
+                date_where = 'beside "Date:" where found, else under the signature'
+                placed = True
         if not placed:
             for job in jobs:
                 date_ops.append({"kind": "text", "x": job["px"] + 4,
