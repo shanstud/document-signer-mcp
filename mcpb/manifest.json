@@ -76,6 +76,18 @@
     {
       "description": "Put a PDF, PNG or JPG into your uploads folder straight from the chat",
       "name": "upload_file"
+    },
+    {
+      "description": "Save how you sign once, so later you can just say \"sign this\"",
+      "name": "save_my_signature"
+    },
+    {
+      "description": "Send someone a private link to sign a PDF in their browser (hosted connector)",
+      "name": "request_signature"
+    },
+    {
+      "description": "See who has signed your requests and get the signed copies",
+      "name": "signature_requests"
     }
   ],
   "version": "1.2.2"

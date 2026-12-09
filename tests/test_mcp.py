@@ -40,8 +40,9 @@ async def main():
             names = sorted(t.name for t in tools.tools)
             print("tools:", names)
             assert names == ["create_pdf", "fill_form", "find_signature_spots", "list_form_fields",
-                             "merge_pdfs", "pdf_info", "sign_pdf", "split_pdf",
-                             "upload_file"], names
+                             "merge_pdfs", "pdf_info", "request_signature",
+                             "save_my_signature", "sign_pdf", "signature_requests",
+                             "split_pdf", "upload_file"], names
 
             r = await session.call_tool("pdf_info", {"input_path": src})
             print("pdf_info:", r.content[0].text.splitlines()[0])

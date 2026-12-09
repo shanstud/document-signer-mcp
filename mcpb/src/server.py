@@ -52,6 +52,11 @@ Getting the document in (never send the person to a portal if you can avoid it):
   (base64; for a large file, send parts and the SHA-256).
 - Otherwise call list_files to see what they already uploaded.
 
+Who is signing:
+- If the person signs, use their saved signature: call sign_pdf with no name
+  or image and it is used automatically. If nothing is saved yet, ask their
+  name once and offer to save it with save_my_signature.
+
 Signing:
 1. find_signature_spots to see the signing lines.
 2. Confirm ONCE, in one short message: the document, who signs, and which
@@ -59,6 +64,11 @@ Signing:
 3. sign_pdf with anchor= the label (anchor_index when it repeats, or
    placements for several lines in one call), tz= the person's timezone.
 4. Show the preview, and give the download link from the result.
+
+Someone else needs to sign too (a partner, client, landlord):
+- Sign the person's own lines first, then call request_signature on the
+  signed copy for the other person's line. Give them the link to send.
+- Later, signature_requests shows who has signed and gives the signed copy.
 
 Results are visual signatures, not certified digital signatures; say so
 only if the person's situation might need a certified one."""
@@ -210,7 +220,22 @@ _rate_lock = threading.Lock()
 _rate_hits: dict = {}
 
 
+_CTX_INTERNAL: contextvars.ContextVar = contextvars.ContextVar("ds_internal", default=False)
+
+
+def _internal_call(fn, *args, **kwargs):
+    """Call another tool from inside a tool without counting it again
+    against the caller's per-minute limit."""
+    tok = _CTX_INTERNAL.set(True)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _CTX_INTERNAL.reset(tok)
+
+
 def _gate_rate() -> None:
+    if _CTX_INTERNAL.get():
+        return
     # Every tool calls _gate_rate() first, so this is the single place
     # that sees every tool call: note the caller's first one (activation
     # instrumentation — a no-op outside hosted user context).
@@ -878,18 +903,20 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
              dry_run: bool = False, placements: str = "",
              date_anchor: str = "", date_anchor_index: int = 0, tz: str = "",
              initials: str = "", initials_all_pages: bool = True,
-             add_summary_page: bool = False) -> list:
+             add_summary_page: bool | None = None) -> list:
     """Place a signature on a PDF and write the signed copy to output_path.
 
     IMPORTANT — before calling this tool you must have confirmed with the user:
     (1) the exact document, (2) who is signing, and (3) where the signature
     goes. Never sign on assumption. The original file is never overwritten.
 
-    Signature source — give exactly one of:
+    Signature source — give at most one of:
       name:            a typed signature (the signer's name, rendered in a
                        handwriting font — Great Vibes, the same font the web
                        app uses for typed signatures)
       signature_image: path to a PNG/JPG image of a handwritten signature
+      Give neither to use the signature saved with save_my_signature (and
+      its timezone, when tz is not given).
 
     Placement:
       anchor:   PREFERRED when the page has a signature label. Give the label
@@ -950,7 +977,8 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 the signer, the timestamp (with timezone) and the SHA-256
                 hashes of the original and signed files. The signed hash
                 is computed before the summary page is added, and the page
-                says so.
+                says so. Default: on for the hosted connector, off locally;
+                pass true or false to choose.
       dry_run:  when true, write NOTHING — return a report of where the
                 signature would go (anchor matches with page, coordinates,
                 occurrence count and page size) so placement can be checked
@@ -985,9 +1013,25 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     _gate_rate()
     # The timezone every stamp in this call uses: the caller's `tz`,
     # else the server-configured DS_DEFAULT_TZ, else UTC.
+    if not name and not signature_image:
+        saved = _load_profile()
+        if saved.get("signature_image") and os.path.isfile(saved["signature_image"]):
+            signature_image = saved["signature_image"]
+        elif saved.get("name"):
+            name = saved["name"]
+        if not tz and saved.get("timezone"):
+            tz = saved["timezone"]
+    elif not tz:
+        tz = _load_profile().get("timezone", "")
     tz = _resolve_tz(tz)
+    if add_summary_page is None:
+        add_summary_page = _in_hosted_mode()
     if bool(name) == bool(signature_image):
-        raise ValueError("Give exactly one of `name` or `signature_image`.")
+        if not name:
+            raise ValueError("Who is signing? Give `name` (a typed signature) or "
+                             "`signature_image` — or save a signature once with "
+                             "save_my_signature and it is used automatically.")
+        raise ValueError("Give only one of `name` or `signature_image`.")
     input_path = _resolve(input_path)
     if signature_image:
         signature_image = _resolve(signature_image)
@@ -1115,6 +1159,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     f'{job["page_idx"] + 1}.')
             chosen = matches[(job["anchor_index"] or 1) - 1]
             job["chosen_no"] = (job["anchor_index"] or 1)
+            job["anchor_baseline"] = chosen["baseline_y"]
             # How far the stamp may extend: from just right of the label to
             # the next real text element on the line (never overprint it),
             # or to the page edge — and never past the 180 pt anchor cap.
@@ -1262,8 +1307,20 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 hi = job["py"] + job["h"] + 10
                 on_row = [m for m in dmatches
                           if lo <= m["baseline_y"] <= hi]
+                # Else the "Date:" line just below the signature line (the
+                # usual "Signature: ___ / Date: ___" pair), when one is
+                # clearly closest.
+                below = []
+                if job.get("anchor_baseline") is not None:
+                    base_y = job["anchor_baseline"]
+                    below = sorted((base_y - m["baseline_y"], i)
+                                   for i, m in enumerate(dmatches)
+                                   if 0 < base_y - m["baseline_y"] <= 40)
                 if len(on_row) == 1:
                     dchosen = on_row[0]
+                elif not on_row and below and (
+                        len(below) == 1 or below[1][0] - below[0][0] > 8):
+                    dchosen = dmatches[below[0][1]]
                 else:
                     auto_skip = (
                         f'{len(dmatches)} "Date:" labels appear on page '
@@ -1989,6 +2046,7 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
                           fontSize=11, leading=15, alignment=TA_LEFT, spaceAfter=8)
     h1 = ParagraphStyle("ds_h1", parent=body, fontName="Helvetica-Bold", fontSize=15,
                         leading=19, spaceAfter=6)
+    sign_line = ParagraphStyle("ds_sign", parent=body, spaceBefore=26)
     h2 = ParagraphStyle("ds_h2", parent=body, fontName="Helvetica-Bold", fontSize=12.5,
                         leading=16, spaceBefore=6, spaceAfter=6)
 
@@ -2037,9 +2095,12 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
         elif items and raw.startswith(("  ", "\t")):
             items[-1] += " " + stripped  # continuation of a list item
         elif _re.match(r"^[A-Za-z][\w ./()'-]{0,40}:\s*_{3,}", stripped):
-            # A signature / date line keeps its own line so it stays an anchor.
+            # A signature / date line keeps its own line so it stays an
+            # anchor; a line someone signs on gets room above it for the ink.
             flush_para(); flush_list()
-            flow.append(Paragraph(_inline_markup(stripped), body))
+            label = stripped.split(":", 1)[0].strip().lower()
+            style = body if label in ("date", "name", "title", "printed name") else sign_line
+            flow.append(Paragraph(_inline_markup(stripped), style))
         else:
             flush_list()
             para.append(stripped)
@@ -2057,6 +2118,368 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
         f"Created {_tool_path(output_path)} ({pages} page{'s' if pages != 1 else ''}). "
         f"Sign it with sign_pdf — use the signature labels in the text as anchors, "
         f"e.g. anchor=\"Signature:\".", output_path)
+
+
+# ---------------------------------------------------------------------------
+# Saved signature: say "sign this" without being asked for your name again.
+# Stored per caller in a profile/ folder that the hourly sweep never touches:
+# users/<id>/profile/ for hosted users, <workdir>/profile/ for the owner, and
+# ~/.document-signer/ in local mode. Only what the person chose to save.
+# ---------------------------------------------------------------------------
+def _profile_dir(create: bool = True) -> str:
+    base = _CTX_BASE.get() or _WORKDIR or os.path.join(os.path.expanduser("~"), ".document-signer")
+    path = os.path.join(base, "profile")
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _load_profile() -> dict:
+    try:
+        with open(os.path.join(_profile_dir(create=False), "profile.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_profile(data: dict) -> None:
+    path = os.path.join(_profile_dir(), "profile.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def _describe_profile(p: dict) -> str:
+    if not p:
+        return "No signature saved yet."
+    bits = []
+    if p.get("signature_image"):
+        bits.append("a handwritten signature image")
+    if p.get("name"):
+        bits.append(f'typed name "{p["name"]}"')
+    if p.get("initials"):
+        bits.append(f'initials "{p["initials"]}"')
+    if p.get("timezone"):
+        bits.append(f'timezone {p["timezone"]}')
+    return "Saved: " + ", ".join(bits) + "."
+
+
+@mcp.tool(title="Save my signature", annotations=_annotations("Save my signature", read_only=False))
+def save_my_signature(name: str = "", initials: str = "", timezone: str = "",
+                      signature_image: str = "", forget: bool = False) -> str:
+    """Save how you sign, once, so later you can just say "sign this".
+    sign_pdf then uses it whenever no name or image is given.
+
+    name:            your typed signature, e.g. "Alex Example"
+    initials:        e.g. "AE" (used only when you ask for initials)
+    timezone:        e.g. "America/New_York" — dates are stamped in it
+    signature_image: path to a PNG/JPG of your handwritten signature (for
+                     example one you just sent with upload_file); a copy is
+                     kept with your profile, so it outlives the upload
+    forget:          true to delete everything saved
+
+    Call with no arguments to see what is saved. Only fields you pass change."""
+    _gate_rate()
+    if forget:
+        folder = _profile_dir()
+        for fname in os.listdir(folder):
+            try:
+                os.remove(os.path.join(folder, fname))
+            except OSError:
+                pass
+        return "Done — your saved signature, initials and timezone are deleted."
+    p = _load_profile()
+    if not any((name, initials, timezone, signature_image)):
+        return _describe_profile(p) + (" Save one with save_my_signature(name=…)."
+                                       if not p else "")
+    if name:
+        name = " ".join(name.split())[:80]
+        p["name"] = name
+    if initials:
+        p["initials"] = "".join(initials.split())[:6]
+    if timezone:
+        _tzinfo(timezone.strip())  # clear error for an unknown timezone name
+        p["timezone"] = timezone.strip()
+    if signature_image:
+        src = _resolve(signature_image)
+        if not os.path.isfile(src):
+            raise ValueError(f"Signature image not found: {signature_image}")
+        _within_workdir(src)
+        _gate_file_size(src)
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg"):
+            raise ValueError("The signature image must be a PNG or JPG.")
+        dest = os.path.join(_profile_dir(), "signature" + ext)
+        for old in ("signature.png", "signature.jpg", "signature.jpeg"):
+            try:
+                os.remove(os.path.join(_profile_dir(), old))
+            except OSError:
+                pass
+        shutil.copyfile(src, dest)
+        p["signature_image"] = dest
+    _save_profile(p)
+    shown = dict(p)
+    return (_describe_profile(shown) + " From now on, sign_pdf uses this when no name or "
+            "image is given" + (" (the image wins over the typed name)."
+                                if p.get("signature_image") and p.get("name") else "."))
+
+
+# ---------------------------------------------------------------------------
+# Signature requests: send someone a private link; they sign in the browser
+# (no account, no key); the signed copy comes back to the person who asked.
+#
+# Each request lives in <workdir>/requests/<sha256(token)>/ — the raw token
+# exists only in the link. A request (and its files) is deleted
+# REQUEST_TTL_SECONDS after it is created, signed or not; this is the one
+# place files are kept longer than an hour, because the other person needs
+# time to open the link, and the result says so plainly.
+# ---------------------------------------------------------------------------
+REQUEST_TTL_SECONDS = int(os.environ.get("DS_REQUEST_TTL_SECONDS", str(72 * 3600)))
+MAX_OPEN_REQUESTS = 20
+_requests_lock = threading.Lock()
+
+
+def _requests_root() -> str:
+    root = os.path.join(_WORKDIR, "requests") if _WORKDIR else ""
+    if root:
+        os.makedirs(root, exist_ok=True)
+    return root
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256((token or "").encode()).hexdigest()
+
+
+def request_dir_for_token(token: str) -> str:
+    """The folder of a request by its link token, or "" if there is none."""
+    root = _requests_root()
+    if not root or not token or len(token) > 200:
+        return ""
+    folder = os.path.join(root, _token_hash(token))
+    return folder if os.path.isfile(os.path.join(folder, "request.json")) else ""
+
+
+def load_request(folder: str) -> dict:
+    with open(os.path.join(folder, "request.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_request(folder: str, data: dict) -> None:
+    path = os.path.join(folder, "request.json")
+    with _requests_lock:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+
+
+def request_files(folder: str, data: dict) -> tuple[str, str]:
+    """(original, signed) file paths of a request. The original keeps its own
+    name, so the signing-summary page and the download show the real name."""
+    original = os.path.join(folder, "original", data["document"])
+    stem = os.path.splitext(data["document"])[0]
+    slug = "".join(c if c.isalnum() else "-" for c in data.get("signer", "")).strip("-")
+    signed = os.path.join(folder, "signed", f"{stem}-signed-by-{slug or 'signer'}.pdf")
+    return original, signed
+
+
+def request_expired(data: dict) -> bool:
+    return time.time() > float(data.get("expires", 0))
+
+
+def sweep_requests() -> None:
+    """Delete signature requests past their expiry (signed or not)."""
+    root = _requests_root()
+    if not root:
+        return
+    for rid in os.listdir(root):
+        folder = os.path.join(root, rid)
+        try:
+            data = load_request(folder)
+            expired = request_expired(data)
+        except (OSError, ValueError):
+            # an unreadable request older than the TTL is removed too
+            try:
+                expired = time.time() - os.path.getmtime(folder) > REQUEST_TTL_SECONDS
+            except OSError:
+                expired = False
+        if expired:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def complete_request(folder: str, typed_name: str, tz: str) -> dict:
+    """Sign a request's document with the signer's typed name (called by the
+    signing page). Returns the updated request record."""
+    data = load_request(folder)
+    if data.get("status") == "signed":
+        return data
+    if request_expired(data):
+        raise ValueError("This signing link has expired.")
+    typed_name = " ".join((typed_name or "").split())[:80]
+    if len(typed_name) < 2:
+        raise ValueError("Please type your full name.")
+    try:
+        _tzinfo(tz)
+    except Exception:
+        tz = "UTC"
+    src, out = request_files(folder, data)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if os.path.exists(out):
+        os.remove(out)
+    spec = data["placements"]
+    if len(spec) == 1:
+        one = spec[0]
+        _internal_call(sign_pdf, src, out, name=typed_name, anchor=one.get("anchor", ""),
+                       anchor_index=int(one.get("anchor_index", 0) or 0),
+                       page=str(one.get("page", "last")),
+                       add_date=bool(data.get("add_date", True)), tz=tz, add_summary_page=True)
+    else:
+        _internal_call(sign_pdf, src, out, name=typed_name, placements=json.dumps(spec),
+                       add_date=bool(data.get("add_date", True)), tz=tz, add_summary_page=True)
+    data.update(status="signed", signed_at=time.time(), signed_name=typed_name, signer_tz=tz)
+    save_request(folder, data)
+    return data
+
+
+@mcp.tool(title="Request a signature", annotations=_annotations("Request a signature", read_only=False))
+def request_signature(input_path: str, signer_name: str, anchor: str = "Signature:",
+                      anchor_index: int = 0, page: str = "last", placements: str = "",
+                      message: str = "", add_date: bool = True) -> str:
+    """Ask someone else to sign a PDF: makes a private link to send them. They
+    open it in any browser, see the document, type their name and sign — no
+    account or key needed. The signed copy (with a signing-summary page)
+    comes back to you: check with signature_requests.
+
+    Confirm with the person first: the document, who should sign, and which
+    line(s) are theirs. Sign your own lines first (sign_pdf), then request
+    the other person's signature on the signed copy.
+
+    input_path:   the PDF, e.g. outputs/consent-signed.pdf
+    signer_name:  who should sign, e.g. "Sam Partner" (shown on the page and
+                  pre-filled; they can correct it)
+    anchor / anchor_index / page: the label beside which they sign (as in
+                  sign_pdf); anchor_index picks among repeats
+    placements:   instead, a JSON list for several lines, as in sign_pdf
+    message:      optional short note shown to them on the signing page
+    add_date:     stamp the date they sign (beside a "Date:" label on the
+                  same line, else under the signature). Default true.
+
+    The link works for 72 hours; the request and its files are then deleted
+    automatically, signed or not. Anyone with the link can sign, so send it
+    only to the signer. Hosted connector only."""
+    _gate_rate()
+    base = os.environ.get("MCP_PUBLIC_BASE_URL", "").rstrip("/")
+    if not base or not _requests_root():
+        raise ValueError("Signature requests need the hosted Document Signer connector "
+                         "(they create a web link for the other person). In this local "
+                         "setup, send them the PDF to sign instead.")
+    src = _resolve(input_path)
+    if not os.path.isfile(src):
+        raise ValueError(f"Input file not found: {input_path}")
+    _within_workdir(src)
+    _gate_file_size(src)
+    signer_name = " ".join((signer_name or "").split())[:80]
+    if not signer_name:
+        raise ValueError("Who should sign? Give signer_name.")
+    if placements:
+        try:
+            spec = json.loads(placements)
+        except ValueError:
+            raise ValueError("placements must be a JSON list, e.g. "
+                             '[{"page": 1, "anchor": "Signature:", "anchor_index": 2}].')
+        if not isinstance(spec, list) or not spec:
+            raise ValueError("placements must be a non-empty JSON list.")
+    else:
+        if not anchor:
+            raise ValueError("Give the label they sign beside, e.g. anchor=\"Signature:\".")
+        spec = [{"page": page, "anchor": anchor, "anchor_index": anchor_index}]
+    me = current_user_id() or "owner"
+    open_count = 0
+    for rid in os.listdir(_requests_root()):
+        try:
+            d = load_request(os.path.join(_requests_root(), rid))
+            if d.get("owner") == me and not request_expired(d):
+                open_count += 1
+        except (OSError, ValueError):
+            pass
+    if open_count >= MAX_OPEN_REQUESTS:
+        raise ValueError(f"You already have {MAX_OPEN_REQUESTS} open signature requests. "
+                         f"They clear 72 hours after they were made — or wait for "
+                         f"some to be signed.")
+    # Check the placement now, so the other person never meets a broken link.
+    _internal_call(sign_pdf, src, "", name=signer_name, placements=json.dumps(spec),
+                   dry_run=True, add_summary_page=False)
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    folder = os.path.join(_requests_root(), _token_hash(token))
+    os.makedirs(os.path.join(folder, "original"))
+    shutil.copyfile(src, os.path.join(folder, "original", os.path.basename(src)))
+    requester = (_load_profile().get("name") or "").strip()
+    if not requester and _in_hosted_mode() and current_user_id() not in ("", "owner"):
+        try:
+            import users as _users_mod
+            for u in _users_mod._load()["users"]:
+                if u.get("id") == current_user_id():
+                    requester = u.get("name", "")
+        except Exception:
+            pass
+    now = time.time()
+    save_request(folder, {
+        "id": _token_hash(token)[:12], "owner": current_user_id() or "owner",
+        "requester": requester or "Someone", "signer": signer_name,
+        "document": os.path.basename(src), "message": (message or "").strip()[:600],
+        "placements": spec, "add_date": bool(add_date), "created": now,
+        "expires": now + REQUEST_TTL_SECONDS, "status": "waiting"})
+    link = f"{base}/sign/{token}"
+    return (f"Signature request ready for {signer_name}. Send them this private link:\n"
+            f"{link}\n"
+            f"They open it, check the document, type their name and sign — no account "
+            f"needed. The link works for 72 hours, then the request and its files are "
+            f"deleted. Anyone with the link can sign, so send it only to {signer_name}. "
+            f"Ask \"has {signer_name} signed?\" any time (signature_requests) to get the "
+            f"signed copy.")
+
+
+@mcp.tool(title="Signature requests", annotations=_annotations("Signature requests", read_only=True))
+def signature_requests() -> str:
+    """Your signature requests: who was asked, for which document, whether
+    they have signed, and — once signed — a download link for the signed
+    copy. Requests disappear 72 hours after they were created."""
+    _gate_rate()
+    root = _requests_root()
+    me = current_user_id() or "owner"
+    rows = []
+    if root:
+        for rid in os.listdir(root):
+            folder = os.path.join(root, rid)
+            try:
+                data = load_request(folder)
+            except (OSError, ValueError):
+                continue
+            if data.get("owner") != me or request_expired(data):
+                continue
+            rows.append((data.get("created", 0), folder, data))
+    if not rows:
+        return "No open signature requests. Make one with request_signature."
+    lines = []
+    for _, folder, data in sorted(rows, reverse=True):
+        hours_left = max(0, int((float(data["expires"]) - time.time()) / 3600))
+        if data.get("status") == "signed":
+            when = datetime.datetime.fromtimestamp(
+                data["signed_at"], _tzinfo(data.get("signer_tz") or "UTC")).strftime(
+                "%d %B %Y, %H:%M %Z")
+            line = (f"✓ {data['document']} — signed by {data.get('signed_name')} "
+                    f"on {when}.")
+            signed = request_files(folder, data)[1]
+            url = _public_download_url(signed) if os.path.isfile(signed) else None
+            if url:
+                line += f" Download (link valid 1 hour): {url}"
+        else:
+            line = (f"… {data['document']} — waiting for {data['signer']} "
+                    f"(link expires in about {hours_left} h).")
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def main():

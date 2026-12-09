@@ -49,6 +49,9 @@ EXPECTED = {
     "split_pdf": ("Split PDF", WRITE),
     "upload_file": ("Upload file", WRITE),
     "create_pdf": ("Create PDF", WRITE),
+    "save_my_signature": ("Save my signature", WRITE),
+    "request_signature": ("Request a signature", WRITE),
+    "signature_requests": ("Signature requests", READ),
 }
 
 

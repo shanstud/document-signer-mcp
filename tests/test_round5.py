@@ -294,10 +294,12 @@ async def stdio_preview():
             await session.initialize()
             tools = await session.list_tools()
             names = sorted(t.name for t in tools.tools)
-            check("stdio server now exposes 9 tools",
+            check("stdio server now exposes 12 tools",
                   names == ["create_pdf", "fill_form", "find_signature_spots",
                             "list_form_fields", "merge_pdfs", "pdf_info",
-                            "sign_pdf", "split_pdf", "upload_file"], f"({names})")
+                            "request_signature", "save_my_signature", "sign_pdf",
+                            "signature_requests", "split_pdf", "upload_file"],
+                  f"({names})")
             r1 = await session.call_tool(
                 "sign_pdf", {"input_path": src, "output_path": outp,
                              "name": "Alex Example", "anchor": "Signature:"})
