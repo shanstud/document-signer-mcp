@@ -506,8 +506,9 @@ async def lifespan(app):
 # ---------------------------------------------------------------------------
 # /sign/{token} — the page someone opens from a signature request. No
 # account, no key: the unguessable token in the link is the permission.
-# They see who asked and the document, type their name (shown live in the
-# same handwriting font that goes on the PDF), tick one box and sign. The
+# They see who asked and the document, then either type their name (shown
+# live in the same handwriting font that goes on the PDF) or draw their
+# signature with a finger or mouse, tick one box and sign. The
 # signed copy goes back to the requester; the signer can download it too.
 # ---------------------------------------------------------------------------
 _SIGN_CSS = """
@@ -535,6 +536,17 @@ border-bottom:2px solid #1c2430;margin:.9rem 0 .3rem;padding:0 .2rem;overflow-wr
 button{width:100%;padding:1rem;font-size:1.1rem;font-weight:700;border:none;border-radius:12px;
 background:#1d9e57;color:#fff;cursor:pointer;transition:transform .05s,opacity .2s}
 button:disabled{opacity:.45;cursor:not-allowed} button:not(:disabled):active{transform:scale(.99)}
+.tabs{display:flex;background:#eef1f5;border-radius:12px;padding:4px;margin:0 0 1rem}
+.tabs button{flex:1;width:auto;padding:.6rem;font-size:1rem;font-weight:600;background:transparent;color:#4a5361;border-radius:9px}
+.tabs button.on{background:#fff;color:#0f1f38;box-shadow:0 1px 4px rgba(15,31,56,.15)}
+.pad{position:relative;margin:.9rem 0 .3rem}
+.pad canvas{display:block;width:100%;height:170px;background:#fff;border:1.5px dashed #b8c3d2;border-radius:12px;
+touch-action:none;cursor:crosshair}
+.pad .line{position:absolute;left:6%;right:6%;bottom:42px;border-bottom:1.5px solid #c9d2de;pointer-events:none}
+.pad .hint{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);text-align:center;color:#9aa5b4;
+pointer-events:none;font-size:1rem}
+.pad .clear{position:absolute;top:8px;right:8px;width:auto;padding:.35rem .75rem;font-size:.85rem;background:#eef1f5;color:#1c2430}
+.hidden{display:none}
 .big{font-size:3rem;margin:.2rem 0} .center{text-align:center}
 a.dl{display:inline-block;margin-top:.6rem;padding:.85rem 1.4rem;background:#0f1f38;color:#fff;border-radius:12px;
 text-decoration:none;font-weight:700}
@@ -689,29 +701,80 @@ async def sign_page(request: Request):
 <div class="card"><div class="doc">{pages or '<p class="center">Preview unavailable.</p>'}</div>{more}</div>
 <div class="card"><form method="post" id="f">
 {where}
-<label class="field" for="n">Type your full name</label>
+<label class="field" for="n">Your full name</label>
 <input type="text" id="n" name="name" value="{html.escape(data.get('signer', ''), quote=True)}"
  autocomplete="name" maxlength="80" required>
-<div class="preview" id="p"></div><p class="caption">This is how your signature will look.</p>
+<p class="caption" style="margin:.35rem 0 1rem">Recorded on the signing-summary page.</p>
+<div class="tabs" role="tablist"><button type="button" id="tt" class="on" role="tab" aria-selected="true">Type</button>
+<button type="button" id="td" role="tab" aria-selected="false">Draw</button></div>
+<div id="typed"><div class="preview" id="p"></div><p class="caption">This is how your signature will look.</p></div>
+<div id="drawn" class="hidden"><div class="pad"><canvas id="c" aria-label="Draw your signature here"></canvas>
+<div class="line"></div><div class="hint" id="h">Draw your signature here</div>
+<button type="button" class="clear" id="cl">Clear</button></div>
+<p class="caption">Use your finger, a stylus or the mouse.</p></div>
 <label class="agree"><input type="checkbox" id="a" name="agree" value="1" required>
-<span>I agree that typing my name above is my signature on this document.</span></label>
+<span id="at">I agree that the signature above is my signature on this document.</span></label>
 <input type="hidden" name="tz" id="tz" value="UTC">
+<input type="hidden" name="drawn" id="dv" value="">
 {err_html}<button type="submit" id="b">Sign document</button>
 <p class="small center" style="margin-top:.8rem">Visual e-signature with a signing-summary page
 (time and file fingerprints). This link stays open for about {hours} more hours, then the
 request and its files are deleted.</p></form></div>
 <script>
-const n=document.getElementById('n'),p=document.getElementById('p'),a=document.getElementById('a'),b=document.getElementById('b');
-function u(){{p.textContent=n.value.trim();b.disabled=!(a.checked&&n.value.trim().length>1);}}
+const $=i=>document.getElementById(i);
+const n=$('n'),p=$('p'),a=$('a'),b=$('b'),c=$('c'),h=$('h'),dv=$('dv');
+let mode='type',ink=0,drawing=false,last=null,ctx=null;
+function ok(){{return n.value.trim().length>1&&(mode==='type'||ink>8);}}
+function u(){{p.textContent=n.value.trim();b.disabled=!(a.checked&&ok());}}
+function size(){{const r=c.getBoundingClientRect(),d=Math.min(window.devicePixelRatio||1,2);
+if(!r.width)return;c.width=Math.round(r.width*d);c.height=Math.round(r.height*d);ctx=c.getContext('2d');
+ctx.scale(d,d);ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#0f1f38';ctx.lineWidth=2.6;ink=0;h.style.display='';u();}}
+function pt(e){{const r=c.getBoundingClientRect();return{{x:e.clientX-r.left,y:e.clientY-r.top}};}}
+c.addEventListener('pointerdown',e=>{{e.preventDefault();drawing=true;c.setPointerCapture(e.pointerId);last=pt(e);
+ctx.beginPath();ctx.arc(last.x,last.y,1.3,0,7);ctx.fillStyle='#0f1f38';ctx.fill();h.style.display='none';}});
+c.addEventListener('pointermove',e=>{{if(!drawing)return;e.preventDefault();const q=pt(e);
+ctx.beginPath();ctx.moveTo(last.x,last.y);ctx.quadraticCurveTo(last.x,last.y,(last.x+q.x)/2,(last.y+q.y)/2);
+ctx.lineTo(q.x,q.y);ctx.stroke();ink+=Math.hypot(q.x-last.x,q.y-last.y)>0.5?1:0;last=q;u();}});
+['pointerup','pointercancel','pointerleave'].forEach(t=>c.addEventListener(t,()=>{{drawing=false;}}));
+$('cl').addEventListener('click',size);
+function setMode(m){{mode=m;$('tt').classList.toggle('on',m==='type');$('td').classList.toggle('on',m==='draw');
+$('tt').setAttribute('aria-selected',m==='type');$('td').setAttribute('aria-selected',m==='draw');
+$('typed').classList.toggle('hidden',m!=='type');$('drawn').classList.toggle('hidden',m!=='draw');
+if(m==='draw'&&!ctx)size();u();}}
+$('tt').addEventListener('click',()=>setMode('type'));$('td').addEventListener('click',()=>setMode('draw'));
+window.addEventListener('resize',()=>{{if(mode==='draw'&&!ink)size();}});
 n.addEventListener('input',u);a.addEventListener('change',u);u();
-try{{document.getElementById('tz').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';}}catch(e){{}}
-document.getElementById('f').addEventListener('submit',()=>{{b.disabled=true;b.textContent='Signing…';}});
+try{{$('tz').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';}}catch(e){{}}
+$('f').addEventListener('submit',e=>{{if(!ok()){{e.preventDefault();return;}}
+dv.value=mode==='draw'?c.toDataURL('image/png'):'';b.disabled=true;b.textContent='Signing…';}});
 </script>"""
     resp = HTMLResponse(_sign_shell(f"Sign {data.get('document', '')} — Document Signer",
                                     "You've been asked to sign", f"by {requester}", body))
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["X-Frame-Options"] = "DENY"
     return resp
+
+
+# A drawn signature arrives as a PNG data URL in the form; the whole form is
+# capped so nobody can post megabytes at the page.
+_SIGN_FORM_MAX = 700 * 1024
+_DATA_URL_PREFIX = "data:image/png;base64,"
+
+
+def _drawn_png(value) -> bytes:
+    if not isinstance(value, str) or not value:
+        return b""
+    if not value.startswith(_DATA_URL_PREFIX):
+        raise ValueError("The drawing didn't come through. Please clear it and draw again.")
+    raw = value[len(_DATA_URL_PREFIX):]
+    if len(raw) > (dsm.MAX_DRAWN_BYTES * 4) // 3 + 4:
+        raise ValueError("That drawing is too large. Please clear it and draw again.")
+    import base64
+    import binascii
+    try:
+        return base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("The drawing didn't come through. Please clear it and draw again.")
 
 
 async def sign_submit(request: Request):
@@ -721,12 +784,25 @@ async def sign_submit(request: Request):
         return err
     if data.get("status") == "signed":
         return RedirectResponse(f"/sign/{token}", status_code=303)
+    try:
+        declared = int(request.headers.get("content-length", "0") or 0)
+    except ValueError:
+        declared = 0
+    if declared > _SIGN_FORM_MAX:
+        return RedirectResponse(
+            f"/sign/{token}?e={quote('That drawing is too large. Please clear it and draw again.')}",
+            status_code=303)
     form = await request.form()
     name = (form.get("name", "") or "").strip()
     if form.get("agree") != "1":
         return RedirectResponse(f"/sign/{token}?e=Please+tick+the+box+to+agree.", status_code=303)
     try:
-        await asyncio.to_thread(dsm.complete_request, folder, name, form.get("tz", "UTC") or "UTC")
+        drawn = _drawn_png(form.get("drawn", "") or "")
+    except ValueError as e:
+        return RedirectResponse(f"/sign/{token}?e={quote(str(e))}", status_code=303)
+    try:
+        await asyncio.to_thread(dsm.complete_request, folder, name,
+                                form.get("tz", "UTC") or "UTC", drawn)
     except ValueError as e:
         return RedirectResponse(f"/sign/{token}?e={quote(str(e))}", status_code=303)
     except Exception:

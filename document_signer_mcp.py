@@ -250,6 +250,9 @@ _rate_hits: dict = {}
 
 
 _CTX_INTERNAL: contextvars.ContextVar = contextvars.ContextVar("ds_internal", default=False)
+# How the signing-summary page names the signer when the signature is an
+# image (a signature drawn on the signing page): set only internally.
+_CTX_SIGNER_LABEL: contextvars.ContextVar = contextvars.ContextVar("ds_signer_label", default="")
 
 
 def _internal_call(fn, *args, **kwargs):
@@ -1549,7 +1552,8 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         timestamp = (datetime.datetime.now(_tzinfo(tz)).strftime(
             "%d %B %Y, %H:%M:%S %Z") + f" ({tz})")
         signer_label = (signer_display if name else
-                        f"signature image ({os.path.basename(signature_image)})")
+                        _CTX_SIGNER_LABEL.get()
+                        or f"signature image ({os.path.basename(signature_image)})")
         last = writer.pages[len(writer.pages) - 1]
         writer.add_page(_summary_page(
             float(last.mediabox.width), float(last.mediabox.height),
@@ -2459,9 +2463,48 @@ def sweep_requests() -> None:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-def complete_request(folder: str, typed_name: str, tz: str) -> dict:
-    """Sign a request's document with the signer's typed name (called by the
-    signing page). Returns the updated request record. Single-use: a lock
+MAX_DRAWN_BYTES = 400 * 1024
+
+
+def _clean_drawn_signature(png: bytes, dest: str) -> None:
+    """Check a signature drawn on the signing page and save a clean copy.
+    It must be a real PNG of sensible size with some ink on it; it is
+    re-encoded (dropping anything but the pixels) and cropped to the ink."""
+    if not png:
+        raise ValueError("Please draw your signature in the box.")
+    if len(png) > MAX_DRAWN_BYTES:
+        raise ValueError("That drawing is too large. Please clear it and draw again.")
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("The drawing didn't come through. Please clear it and draw again.")
+    from PIL import Image
+    import io
+    try:
+        with Image.open(io.BytesIO(png)) as im:
+            if im.width > 3000 or im.height > 1500 or im.width < 20 or im.height < 10:
+                raise ValueError("bad size")
+            im.load()
+            rgba = im.convert("RGBA")
+    except Exception:
+        raise ValueError("The drawing didn't come through. Please clear it and draw again.")
+    alpha = rgba.getchannel("A")
+    box = alpha.point(lambda v: 255 if v > 40 else 0).getbbox()
+    if not box:
+        raise ValueError("Please draw your signature in the box.")
+    inked = sum(1 for v in alpha.getdata() if v > 40)
+    if inked < 60 or (box[2] - box[0]) < 25:
+        raise ValueError("That looks too small to be a signature. Please draw it a little bigger.")
+    pad = 6
+    box = (max(0, box[0] - pad), max(0, box[1] - pad),
+           min(rgba.width, box[2] + pad), min(rgba.height, box[3] + pad))
+    out = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    out.paste(rgba, (0, 0))
+    out.crop(box).save(dest, "PNG")
+
+
+def complete_request(folder: str, typed_name: str, tz: str, drawn_png: bytes = b"") -> dict:
+    """Sign a request's document with the signer's typed name, or with the
+    signature they drew on the page (drawn_png), the typed name then being
+    recorded on the summary page (called by the signing page). Returns the updated request record. Single-use: a lock
     file claims the request, so two people submitting at once can't both
     sign; the second gets the first one's result."""
     lock = os.path.join(folder, "signing.lock")
@@ -2474,7 +2517,7 @@ def complete_request(folder: str, typed_name: str, tz: str) -> dict:
             return data
         raise ValueError("Someone is signing this right now — reload the page in a moment.")
     try:
-        return _complete_request_locked(folder, typed_name, tz)
+        return _complete_request_locked(folder, typed_name, tz, drawn_png)
     finally:
         data = load_request(folder)
         if data.get("status") != "signed":
@@ -2484,7 +2527,8 @@ def complete_request(folder: str, typed_name: str, tz: str) -> dict:
                 pass
 
 
-def _complete_request_locked(folder: str, typed_name: str, tz: str) -> dict:
+def _complete_request_locked(folder: str, typed_name: str, tz: str,
+                             drawn_png: bytes = b"") -> dict:
     data = load_request(folder)
     if data.get("status") == "signed":
         return data
@@ -2501,19 +2545,38 @@ def _complete_request_locked(folder: str, typed_name: str, tz: str) -> dict:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if os.path.exists(out):
         os.remove(out)
-    spec = data["placements"]
-    if len(spec) == 1:
-        one = spec[0]
-        _internal_call(sign_pdf, src, out, name=typed_name, anchor=one.get("anchor", ""),
-                       anchor_index=int(one.get("anchor_index", 0) or 0),
-                       page=str(one.get("page", "last")),
-                       offset_x=float(one.get("offset_x", 0) or 0),
-                       offset_y=float(one.get("offset_y", 0) or 0),
-                       add_date=bool(data.get("add_date", True)), tz=tz, add_summary_page=True)
-    else:
-        _internal_call(sign_pdf, src, out, name=typed_name, placements=json.dumps(spec),
-                       add_date=bool(data.get("add_date", True)), tz=tz, add_summary_page=True)
-    data.update(status="signed", signed_at=time.time(), signed_name=typed_name, signer_tz=tz)
+    sig = {"name": typed_name}
+    drawn_path = ""
+    if drawn_png:
+        drawn_path = os.path.join(folder, "drawn-signature.png")
+        _clean_drawn_signature(drawn_png, drawn_path)
+        sig = {"signature_image": drawn_path}
+    label_tok = _CTX_SIGNER_LABEL.set(f"{typed_name} (signature drawn on the signing page)"
+                                      if drawn_png else "")
+    try:
+        spec = data["placements"]
+        if len(spec) == 1:
+            one = spec[0]
+            _internal_call(sign_pdf, src, out, anchor=one.get("anchor", ""),
+                           anchor_index=int(one.get("anchor_index", 0) or 0),
+                           page=str(one.get("page", "last")),
+                           offset_x=float(one.get("offset_x", 0) or 0),
+                           offset_y=float(one.get("offset_y", 0) or 0),
+                           add_date=bool(data.get("add_date", True)), tz=tz,
+                           add_summary_page=True, **sig)
+        else:
+            _internal_call(sign_pdf, src, out, placements=json.dumps(spec),
+                           add_date=bool(data.get("add_date", True)), tz=tz,
+                           add_summary_page=True, **sig)
+    finally:
+        _CTX_SIGNER_LABEL.reset(label_tok)
+        if drawn_path:
+            try:
+                os.remove(drawn_path)
+            except OSError:
+                pass
+    data.update(status="signed", signed_at=time.time(), signed_name=typed_name, signer_tz=tz,
+                signature_kind="drawn" if drawn_png else "typed")
     save_request(folder, data)
     return data
 
@@ -2523,8 +2586,8 @@ def request_signature(input_path: str, signer_name: str, anchor: str = "Signatur
                       anchor_index: int = 0, page: str = "last", placements: str = "",
                       message: str = "", add_date: bool = True) -> str:
     """Ask someone else to sign a PDF: makes a private link to send them. They
-    open it in any browser, see the document, type their name and sign — no
-    account or key needed. The signed copy (with a signing-summary page)
+    open it in any browser, see the document, and sign by typing their name or
+    drawing their signature (finger or mouse) — no account or key needed. The signed copy (with a signing-summary page)
     comes back to you: check with signature_requests.
 
     Confirm with the person first: the document, who should sign, and which

@@ -11,6 +11,9 @@
   box; the signed copy (with summary page) comes back via
   signature_requests to the requester only; the link is single-use and
   expires; expired requests are swept
+- a signer can draw their signature instead of typing it: the drawing is
+  checked (real PNG, size, some ink), cleaned, placed, named on the summary
+  page, and not kept afterwards
 - the key page and landing page render the new setup
 
 Run: .venv/bin/python tests/test_signing_flow.py
@@ -256,6 +259,73 @@ def main():
     check("only one of two simultaneous signers signs",
           final.get("status") == "signed" and sum(1 for r in results if r == final["signed_name"]) >= 1
           and len({r for r in results if not r.startswith("refused")}) == 1, str(results))
+
+    # ---------------- a drawn signature ----------------
+    import io
+    from PIL import Image, ImageDraw
+
+    def png_bytes(img):
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+
+    def data_url(raw):
+        return "data:image/png;base64," + base64.b64encode(raw).decode()
+
+    sig_img = Image.new("RGBA", (700, 170), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(sig_img)
+    pen.line([(60, 120), (140, 50), (210, 125), (300, 60), (390, 118), (520, 70), (620, 110)],
+             fill=(15, 31, 56, 255), width=5)
+    good = png_bytes(sig_img)
+    blank = png_bytes(Image.new("RGBA", (700, 170), (0, 0, 0, 0)))
+    dot_img = Image.new("RGBA", (700, 170), (0, 0, 0, 0))
+    ImageDraw.Draw(dot_img).ellipse((300, 80, 304, 84), fill=(15, 31, 56, 255))
+    dot = png_bytes(dot_img)
+
+    tok, _ = as_user(alice["id"])
+    try:
+        out3 = ds.request_signature("outputs/mine.pdf", "Dana Drawer", anchor="Signature:", page="1")
+    finally:
+        ds.reset_user_context(tok)
+    token3 = re.search(r"/sign/([0-9a-f]{64})", out3).group(1)
+    page = client.get(f"/sign/{token3}")
+    check("signing page offers Type and Draw",
+          'id="td"' in page.text and ">Draw<" in page.text and "<canvas" in page.text
+          and "touch-action:none" in page.text)
+    base_form = {"name": "Dana Drawer", "agree": "1", "tz": "America/New_York"}
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": "data:image/gif;base64,R0lGOD"})
+    check("a drawing that isn't a PNG is refused", "draw again" in html.unescape(r.text))
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": "data:image/png;base64,@@@not-b64"})
+    check("broken base64 is refused", "draw again" in html.unescape(r.text))
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": data_url(b"not a png at all")})
+    check("bytes that aren't a PNG are refused", "draw again" in html.unescape(r.text))
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": data_url(blank)})
+    check("an empty drawing is refused", "draw your signature" in html.unescape(r.text).lower())
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": data_url(dot)})
+    check("a dot is refused as too small", "too small" in html.unescape(r.text))
+    huge = "data:image/png;base64," + "A" * (800 * 1024)
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": huge})
+    check("an oversized post is refused", "too large" in html.unescape(r.text))
+    check("nothing was signed by the refused attempts",
+          ds.load_request(ds.request_dir_for_token(token3)).get("status") != "signed")
+    r = client.post(f"/sign/{token3}", data={**base_form, "drawn": data_url(good)})
+    check("signing with a drawing succeeds", "Signed. Thank you, Dana Drawer!" in html.unescape(r.text))
+    folder3 = ds.request_dir_for_token(token3)
+    rec3 = ds.load_request(folder3)
+    check("request records that the signature was drawn", rec3.get("signature_kind") == "drawn")
+    check("the drawing is not kept on the server",
+          not os.path.exists(os.path.join(folder3, "drawn-signature.png")))
+    signed3 = ds.request_files(folder3, rec3)[1]
+    reader3 = PdfReader(signed3)
+    summary3 = reader3.pages[-1].extract_text()
+    check("summary page names the signer and says the signature was drawn",
+          "Dana Drawer" in summary3 and "drawn" in summary3, summary3[:200])
+    import pymupdf
+    with pymupdf.open(signed3) as d3:
+        check("the drawn signature is placed on the page as an image",
+              len(d3[0].get_images()) >= 1)
+    check("the typed-name font text is not used for a drawn signature",
+          "Dana Drawer" not in reader3.pages[0].extract_text())
 
     # ---------------- bad and expired links ----------------
     check("unknown link gets a friendly page",
