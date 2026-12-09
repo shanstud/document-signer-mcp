@@ -229,16 +229,19 @@ code{{background:#f0f2f5;padding:.1rem .3rem;border-radius:4px}} button{{cursor:
 <body><h1>Document Signer — your files</h1>{body}</body></html>"""
 
 
-def _login_page(error: str = "") -> HTMLResponse:
+def _login_page(error: str = "", email: str = "") -> HTMLResponse:
     err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    # Keep the email the person typed, so a wrong key doesn't mean retyping it.
+    email_value = html.escape(email, quote=True)
     body = f"""{err}<div class="card"><form method="post" action="/files/login">
-    <label>Your email (leave blank if you are the owner)<br><input type="email" name="email"
-    style="width:100%;padding:.5rem;margin:.4rem 0"></label>
-    <label>Personal key — or the portal password for the owner<br><input type="password" name="password" required
-    style="width:100%;padding:.5rem;margin:.4rem 0"></label>
+    <label>Your email<br><input type="email" name="email" value="{email_value}"
+    autocomplete="email" style="width:100%;padding:.5rem;margin:.4rem 0"></label>
+    <label>Your personal key<br><input type="password" name="password" required
+    autocomplete="current-password" style="width:100%;padding:.5rem;margin:.4rem 0"></label>
     <button type="submit" style="padding:.5rem 1rem">Sign in</button></form>
-    <p class="note">Everyone signs in with the email + free personal key they got from
-    <a href="/get-key">the key page</a>. The owner signs in with the portal password and no email.</p></div>"""
+    <p class="note">Use the email and free personal key you got from
+    <a href="/get-key">the key page</a>. No key yet? It takes a minute to get one.
+    Owner: just enter the portal password in the key box.</p></div>"""
     return HTMLResponse(_PAGE.format(body=body))
 
 
@@ -276,24 +279,45 @@ async def files_page(request: Request) -> HTMLResponse:
     return HTMLResponse(_PAGE.format(body=body))
 
 
+def _is_owner_password(secret: str) -> bool:
+    """True when `secret` is the portal password. Compared as bytes so a
+    non-ASCII entry can never raise, and with both sides trimmed so a stray
+    space from copy-paste (or in the Fly secret) does not lock the owner out."""
+    owner = PORTAL_PASSWORD.strip()
+    return bool(owner and secret) and hmac.compare_digest(secret.encode(), owner.encode())
+
+
 async def login(request: Request):
     form = await request.form()
     email = (form.get("email", "") or "").strip()
-    password = form.get("password", "") or ""
+    # Trim the key / password too: a space picked up when pasting is the
+    # most common reason a correct key is refused.
+    secret = (form.get("password", "") or "").strip()
     kind = identity = None
-    if email:
-        user = users_mod.verify_email_key(email, password)
+    # The owner password works whether or not something was typed in the
+    # email box, so the owner can't be refused just for filling in an email.
+    if _is_owner_password(secret):
+        kind, identity = "owner", "owner"
+    elif email:
+        user = users_mod.verify_email_key(email, secret)
         if user:
             kind, identity = "user", user["id"]
-    elif PORTAL_PASSWORD and hmac.compare_digest(password, PORTAL_PASSWORD):
-        kind, identity = "owner", "owner"
     if kind:
         resp = RedirectResponse("/files", status_code=303)
         resp.set_cookie(COOKIE_NAME, _make_session(kind, identity), max_age=12 * 3600,
                         httponly=True, samesite="lax", secure=COOKIE_SECURE)
         return resp
-    return _login_page("Those sign-in details don't match — check the email and key "
-                       "(or the portal password), and try again.")
+    # Say what to try next instead of one generic message.
+    if not email and not PORTAL_PASSWORD.strip():
+        error = ("Owner sign-in isn't set up on this server. Sign in with your email "
+                 "and your personal key from the key page.")
+    elif not email:
+        error = ("That isn't the portal password. If you aren't the owner, enter your "
+                 "email and your personal key instead.")
+    else:
+        error = ("That email and key don't match. Check that you're using the key "
+                 "for this email, or get a new key from the key page.")
+    return _login_page(error, email)
 
 
 async def logout(request: Request):
