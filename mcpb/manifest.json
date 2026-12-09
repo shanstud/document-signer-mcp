@@ -68,7 +68,27 @@
     {
       "name": "find_signature_spots",
       "description": "Scan a PDF for candidate signing spots (Signature, Sign here, Initials, Date:, Name:) with page numbers and bounding boxes"
+    },
+    {
+      "description": "Turn the text of a document drafted in the chat into a PDF, ready to sign",
+      "name": "create_pdf"
+    },
+    {
+      "description": "Put a PDF, PNG or JPG into your uploads folder straight from the chat",
+      "name": "upload_file"
+    },
+    {
+      "description": "Save how you sign once, so later you can just say \"sign this\"",
+      "name": "save_my_signature"
+    },
+    {
+      "description": "Send someone a private link to sign a PDF in their browser (hosted connector)",
+      "name": "request_signature"
+    },
+    {
+      "description": "See who has signed your requests and get the signed copies",
+      "name": "signature_requests"
     }
   ],
-  "version": "1.2.2"
+  "version": "1.3.0"
 }

@@ -28,7 +28,7 @@ There are two ways to run this server, and they are **not** the same on privacy.
 | Best for | The original Document Signer promise: *your document never leaves your device* | Using the connector in the cloud with nothing to install — bring your own free key |
 | Access | Runs on your machine | A free personal key from the [key page](https://mcp.documentsigner.online/get-key) — your files are private to your key |
 
-**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://mcp.documentsigner.online/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://mcp.documentsigner.online/mcp`; API key = your key), then upload PDFs at the [files page](https://mcp.documentsigner.online/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it.
+**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://mcp.documentsigner.online/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://mcp.documentsigner.online/mcp`; API key = your key), then upload PDFs at the [files page](https://mcp.documentsigner.online/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it. Two things are kept longer, and only when you ask for them: a signature you save with `save_my_signature` (until you delete it with `forget=true`), and a signature request made with `request_signature` (its document, for 72 hours, so the other person has time to sign — then it is deleted, signed or not).
 
 One honest qualification for the local mode: PDF processing happens on your machine. What you type to your AI assistant is handled by your AI provider as usual.
 
@@ -43,6 +43,11 @@ One honest qualification for the local mode: PDF processing happens on your mach
 | `merge_pdfs` | Combines several PDFs into one, in order. |
 | `split_pdf` | Extracts a page range (`"1-3,5"`) or splits every page into its own file. |
 | `pdf_info` | Reports page count, encryption status and page sizes. |
+| `create_pdf` | Turns the text of a document drafted in the chat (a consent, letter, short agreement) into a clean PDF, ready for `sign_pdf` — no upload needed. Light markdown: `#` headings, numbered and bulleted lists, `**bold**`; signature lines like `Signature: ____` stay on their own line so they work as anchors. A bare output name lands in your `outputs/`. |
+| `save_my_signature` | Saves how you sign — typed name, initials, timezone, or a handwritten signature image — so later you can just say “sign this”: `sign_pdf` uses it whenever no name or image is given. Call with no arguments to see what's saved; `forget=true` deletes it. |
+| `request_signature` | Hosted connector: makes a private link for someone else to sign a PDF in their browser — no account or key. They see who asked and the document, type their name (previewed in the signature font), tick to agree and sign. The placement is checked before the link is made. The link lasts 72 hours, then the request and its files are deleted, signed or not. |
+| `signature_requests` | Your open requests: who was asked, whether they've signed, and a download link for each signed copy (with its signing-summary page). |
+| `upload_file` | Puts a PDF, PNG or JPG into your `uploads/` folder straight from the chat, as base64 — one call for a small file, or `part=1, 2, …` with `last=true` for a large one. Pass the file's `sha256` and a damaged upload is discarded rather than kept. Same limits as the portal (20 MB per file, deleted after 1 hour); never overwrites an existing file. |
 | `list_files` | Lists the files in the user's hosted workspace. |
 
 **Safety built in:** the `sign_pdf` tool instructs the assistant to confirm the document, the signer and the placement with you before signing, and refuses to overwrite the original file. Encrypted PDFs are not supported.
@@ -101,7 +106,7 @@ claude mcp add document-signer -- python3 /path/to/document-signer-mcp/server.py
     "document-signer": {
       "command": "docker",
       "args": ["run", "-i", "--rm", "-v", "/path/to/your/pdfs:/docs", "-e", "MCP_WORKDIR=/docs",
-               "ghcr.io/shanstud/document-signer-mcp:1.2.2"]
+               "ghcr.io/shanstud/document-signer-mcp:1.3.0"]
     }
   }
 }

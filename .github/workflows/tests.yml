@@ -35,9 +35,15 @@ jobs:
         run: python tests/test_round5.py
       - name: Round-5b suite (smart date defaults, timezone chain)
         run: python tests/test_round5b.py
-      - name: Round-5b suite (auto date anchor, DS_DEFAULT_TZ chain)
-        run: python tests/test_round5b.py
       - name: Growth instrumentation suite (activation stats, /stats readout)
         run: python tests/test_stats.py
       - name: Round-6 suite (tool titles + annotations, bundle icon/privacy)
         run: python tests/test_round6.py
+      - name: Portal sign-in suite (forgiving owner/user login)
+        run: python tests/test_portal_login.py
+      - name: Create/upload suite (create_pdf, upload_file)
+        run: python tests/test_create_upload.py
+      - name: Signing-flow suite (saved signature, requests, /sign page, setup pages)
+        run: python tests/test_signing_flow.py
+      - name: Hosted paths suite (no server folders in results)
+        run: python tests/test_hosted_paths.py

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round-6 tests: Connectors Directory readiness (v1.2.2).
+"""Round-6 tests: Connectors Directory readiness (v1.3.0).
 
 1. TOOL TITLES + ANNOTATIONS — every tool carries a human-readable
    title and the behaviour hints, and the hints are TRUE to the code:
@@ -13,7 +13,7 @@
 2. BUNDLE GAPS — mcpb/manifest.json declares icon.png and a
    privacy_policies array; mcpb/icon.png is a real 512x512 PNG;
    mcpb/src/server.py stays byte-identical to document_signer_mcp.py.
-3. VERSION — 1.2.2 in server.json (+ OCI tag), both pyprojects and
+3. VERSION — 1.3.0 in server.json (+ OCI tag), both pyprojects and
    the bundle manifest.
 
 Run:  .venv/bin/python tests/test_round6.py
@@ -47,6 +47,11 @@ EXPECTED = {
     "fill_form": ("Fill form", WRITE),
     "merge_pdfs": ("Merge PDFs", WRITE),
     "split_pdf": ("Split PDF", WRITE),
+    "upload_file": ("Upload file", WRITE),
+    "create_pdf": ("Create PDF", WRITE),
+    "save_my_signature": ("Save my signature", WRITE),
+    "request_signature": ("Request a signature", WRITE),
+    "signature_requests": ("Signature requests", READ),
 }
 
 
@@ -150,15 +155,15 @@ def main():
     check("mcpb/src/server.py byte-identical to document_signer_mcp.py",
           main_src == bundle_src)
 
-    print("== version 1.2.2 ==")
+    print("== version 1.3.0 ==")
     sj = json.load(open(os.path.join(ROOT, "server.json")))
-    check("server.json is 1.2.2", sj["version"] == "1.2.2")
-    check("server.json OCI tag is 1.2.2",
-          "document-signer-mcp:1.2.2" in json.dumps(sj))
+    check("server.json is 1.3.0", sj["version"] == "1.3.0")
+    check("server.json OCI tag is 1.3.0",
+          "document-signer-mcp:1.3.0" in json.dumps(sj))
     for rel in ("pyproject.toml", "mcpb/pyproject.toml"):
         text = open(os.path.join(ROOT, rel)).read()
-        check(f"{rel} is 1.2.2", 'version = "1.2.2"' in text)
-    check("mcpb manifest is 1.2.2", mani["version"] == "1.2.2")
+        check(f"{rel} is 1.3.0", 'version = "1.3.0"' in text)
+    check("mcpb manifest is 1.3.0", mani["version"] == "1.3.0")
 
     print()
     if FAILURES:
