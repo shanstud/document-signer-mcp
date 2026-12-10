@@ -139,6 +139,31 @@ def issue_key(name: str, email: str, *, current_key: str = "") -> tuple[dict, st
     return dict(user), token
 
 
+
+def oauth_stage_account(issuer: str, subject: str) -> dict:
+    """Resolve a verified issuer+subject without trusting email for linking."""
+    if not STORE_PATH or not issuer or not subject:
+        raise ValueError("OAuth identity storage unavailable")
+    # Never share the legacy accounts' identity namespace or trust an email
+    # claim to acquire a preexisting account.
+    user_id = "u_oauth_" + _hash(json.dumps([issuer, subject], ensure_ascii=True))
+    with _lock:
+        try:
+            with open(STORE_PATH, encoding="utf-8") as source:
+                data = json.load(source)
+            if not isinstance(data, dict) or not isinstance(data.get("users"), list):
+                raise ValueError("Invalid OAuth identity store")
+        except FileNotFoundError:
+            data = {"users": []}
+        user = next((u for u in data["users"] if u.get("id") == user_id), None)
+        if user is None:
+            # No copied OIDC profile, email, name, token or key.
+            user = {"id": user_id, "created": time.time()}
+            data["users"].append(user)
+            _save(data)
+        return dict(user)
+
+
 def verify_token(token: str) -> dict | None:
     """Resolve a bearer token to its user, or None."""
     if not token or not STORE_PATH:
