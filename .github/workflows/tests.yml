@@ -49,3 +49,5 @@ jobs:
         run: python tests/test_hosted_paths.py
       - name: Self-service pages (decline, cancel, undo on the website)
         run: python tests/test_self_service.py
+      - name: Fill-line placement suite (legibility and no partial output)
+        run: python tests/test_fill_line_fit.py
