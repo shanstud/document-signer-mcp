@@ -187,14 +187,34 @@ def _confine_root() -> str:
     return _CTX_CONFINE.get() or _WORKDIR
 
 
+_OWNER_WORKSPACE_FOLDERS = {"uploads", "outputs"}
+
+
+def _owner_workspace_key(path: str) -> str | None:
+    """Short reference for an owner file in the two standard storage folders."""
+    if current_user_id() != "owner" or not _confine_root() or not path:
+        return None
+    key = os.path.relpath(os.path.realpath(path), os.path.realpath(_confine_root()))
+    if key.split(os.sep, 1)[0] in _OWNER_WORKSPACE_FOLDERS:
+        return key
+    return None
+
+
 def _resolve(path: str) -> str:
     """Resolve an INPUT path for the current caller: in hosted mode a
     relative path is read against the caller's base directory (list_files
     returns paths like "uploads/contract.pdf"). Absolute paths and local
     mode pass through unchanged."""
     base = _CTX_BASE.get()
-    if base and path and not os.path.isabs(path):
-        return os.path.join(base, path)
+    if path and not os.path.isabs(path):
+        if base:
+            return os.path.join(base, path)
+        # Owner demo paths (demo-files/...) still resolve relative to the
+        # process. Only the documented workspace aliases use the workdir.
+        if current_user_id() == "owner" and _confine_root() and (
+            path.split(os.sep, 1)[0] in _OWNER_WORKSPACE_FOLDERS
+        ):
+            return os.path.join(_confine_root(), path)
     return path
 
 
@@ -216,9 +236,12 @@ def _resolve_output(path: str) -> str:
 def _shown(path: str) -> str:
     """A path as the caller should see it. Hosted users get a short path
     inside their workspace ("outputs/signed.pdf"), never the server's real
-    folders; the owner and local mode see the path unchanged."""
-    if not path or not _in_hosted_mode() or current_user_id() == "owner":
+    folders. The owner gets the same keys for uploads/ and outputs/, and
+    keeps legacy paths elsewhere. Local mode is unchanged."""
+    if not path or not _in_hosted_mode():
         return path
+    if current_user_id() == "owner":
+        return _owner_workspace_key(path) or path
     base = _CTX_BASE.get()
     try:
         if base and os.path.commonpath([os.path.realpath(path), os.path.realpath(base)]) \
@@ -1993,7 +2016,7 @@ def _tool_path(abs_path: str) -> str:
     base = _CTX_BASE.get()
     if base:
         return os.path.relpath(abs_path, base)
-    return abs_path
+    return _owner_workspace_key(abs_path) or abs_path
 
 
 def _safe_upload_name(filename: str) -> str:
