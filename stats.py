@@ -3,27 +3,22 @@
 Growth instrumentation (panel growth-plan condition 1): the owner needs
 to know whether strangers actually activate — get a key, make a tool
 call, complete a signing — without the service keeping any record of
-WHAT anyone signed. This module therefore stores exactly one number in
-$MCP_WORKDIR/stats.json:
-
-    {"keys_issued_total": <int>}
-
-incremented once per NEW account (the first key issuance for an email;
-re-issuing a key for an existing account revokes the old key but does
-not double-count). Every other figure in the owner readout is derived
-at read time from the first-event timestamps on the user records in
-users.json (first_tool_call_at / first_successful_sign_at /
-first_successful_fill_at / active_weeks), so there is no second copy of
-per-user data here to drift out of sync.
+WHAT anyone signed. This module stores only two aggregate counters in
+stats.json: distinct personal keys issued and PDFs successfully produced
+by hosted customer signing. The latter counts one per successful sign operation or completed
+recipient request, not unique source files or pages. All other figures
+are derived from existing user activation timestamps and UTC week buckets
+in users.json. Neither the owner nor Desktop activity is counted.
 
 Nothing in this module — or in the users.py activation fields — ever
 records document contents, filenames, signature names, form values,
-IP addresses or user agents. Counts and first-event timestamps only.
+IP addresses or user agents. Counts, first-event timestamps and existing
+week buckets only.
 
 Persistence: stats.json lives on the same disk as users.json, so it has
-exactly the same limits — on the Render free tier the filesystem is
-wiped on spin-down/redeploy, and BOTH files reset together.
+the same lifecycle as the accounts on the persistent Fly.io volume.
 """
+import datetime
 import json
 import os
 import threading
@@ -54,15 +49,23 @@ def _save(data: dict) -> None:
     os.replace(tmp, STORE_PATH)
 
 
-def record_key_issued() -> None:
-    """Count one newly issued key (called by users.issue_key only when a
-    brand-new account is created). No-op in local mode (no store)."""
+def _increment(counter: str) -> None:
     if not STORE_PATH:
         return
     with _lock:
         data = _load()
-        data["keys_issued_total"] = int(data.get("keys_issued_total", 0)) + 1
+        data[counter] = int(data.get(counter, 0)) + 1
         _save(data)
+
+
+def record_key_issued() -> None:
+    """Called once for each brand-new personal account."""
+    _increment("keys_issued_total")
+
+
+def record_sign_success() -> None:
+    """Record one finished hosted customer PDF; no document metadata."""
+    _increment("documents_signed_total")
 
 
 def keys_issued_total() -> int:
@@ -86,12 +89,18 @@ def summary() -> dict:
     """The owner readout, derived fresh from stats.json + users.json.
 
     keys_issued_total counts every account ever created on this disk;
-    the rest count CURRENT user records carrying each first-event
-    timestamp, and records whose active_weeks list spans two or more
-    distinct ISO weeks (repeat activity without any per-call log)."""
+    the signing total counts completed operations since instrumentation
+    began. The remaining figures count current accounts by their existing
+    timestamps and ISO week buckets, without adding any per-call logs."""
     users = _load_users()
+    iso = datetime.datetime.now(datetime.timezone.utc).isocalendar()
+    week = f"{iso.year:04d}-W{iso.week:02d}"
+    totals = _load() if STORE_PATH else {}
     return {
-        "keys_issued_total": keys_issued_total(),
+        "keys_issued_total": int(totals.get("keys_issued_total", 0)),
+        "documents_signed_total": int(totals.get("documents_signed_total", 0)),
+        "accounts_active_this_week": sum(1 for user in users
+                                         if week in (user.get("active_weeks") or [])),
         "accounts": len(users),
         "keys_with_tool_call": sum(
             1 for u in users if u.get("first_tool_call_at")),

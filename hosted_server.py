@@ -36,10 +36,9 @@ Same tools as document_signer_mcp.py, packaged for a public host (Render):
   hash is stored, and the request is deleted 72 hours after it was made
 - one extra hosted-only tool, list_files, shows the CALLER's files only
 - an owner-only activation readout at /stats (portal owner session):
-  counts only — keys issued, and how many keys reached a first tool
-  call, a first successful sign and a first successful form fill, plus
-  repeat-week activity — from stats.json + the first-event timestamps
-  in users.json (see stats.py). No document data is ever recorded
+  counts only — keys issued, active accounts this week, and successful
+  signing operations, plus first-event metrics (see stats.py). These
+  metrics do not record document data.
 
 The stdio / Claude Desktop entrypoint (server.py) is unaffected.
 """
@@ -147,8 +146,16 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Mount, Route
+
+OAUTH_STAGE = None
+if os.environ.get("DS_OAUTH_STAGE") == "1":
+    from oauth_stage import StageOAuth
+
+    OAUTH_STAGE = StageOAuth.from_env(PUBLIC_BASE, os.environ.get("MCP_WORKDIR", ""))
+    # Each request has its own OAuth actor; no shared MCP session state.
+    dsm.mcp.settings.stateless_http = True
 
 mcp_app = dsm.mcp.streamable_http_app()
 
@@ -225,7 +232,15 @@ async def serve_download(request: Request):
         if rec.get("file") != name:
             return PlainTextResponse("not found", status_code=404)
         auth = request.headers.get("authorization", "")
-        if auth.startswith("Bearer ") and auth[7:] != TOKEN:
+        if OAUTH_STAGE is not None and auth:
+            subject = await asyncio.to_thread(
+                OAUTH_STAGE.authenticate, auth[7:] if auth.startswith("Bearer ") else "")
+            if not subject:
+                return PlainTextResponse("not found", status_code=404)
+            other = users_mod.oauth_stage_account(OAUTH_STAGE.issuer, subject)
+            if other["id"] != rec.get("user"):
+                return PlainTextResponse("not found", status_code=404)
+        elif auth.startswith("Bearer ") and auth[7:] != TOKEN:
             other = users_mod.verify_token(auth[7:])
             if other is not None and other.get("id") != rec.get("user"):
                 return PlainTextResponse("not found", status_code=404)
@@ -394,8 +409,8 @@ async def root_page(request: Request):
 # ---------------------------------------------------------------------------
 # /stats — owner-only activation readout (growth instrumentation). Behind
 # the portal's OWNER session (password login); a regular user's session —
-# or none — gets a 403. Counts only, derived per request from stats.json
-# (keys issued) and the first-event timestamps in users.json (stats.py).
+# or none — gets a 403. Counts only, from stats.json and existing
+# timestamps and week buckets in users.json (see stats.py).
 # ---------------------------------------------------------------------------
 _STATS_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -421,6 +436,8 @@ async def stats_page(request: Request):
         for label, value in (
             ("Personal keys issued", s["keys_issued_total"]),
             ("Accounts on file", s["accounts"]),
+            ("Active accounts this week (UTC)", s["accounts_active_this_week"]),
+            ("Documents signed since counting began", s["documents_signed_total"]),
             ("Keys with at least one tool call", s["keys_with_tool_call"]),
             ("Keys with at least one successful signing",
              s["keys_with_successful_sign"]),
@@ -431,14 +448,12 @@ async def stats_page(request: Request):
         ))
     body = f"""
     <div class="card"><table>{rows}</table>
-    <p class="note">Counts and first-event timestamps only — the service never
-    records document contents, filenames, form values, IP addresses or user
-    agents. "Keys issued" counts each account once, when its first key was
-    created; re-issued keys do not add to it. The per-key figures count
-    accounts whose first tool call / signing / form fill has happened.
-    These files live on the same disk as the user accounts: if the host
-    wipes its filesystem (the free tier does, on spin-down), the counts
-    reset together with the accounts.</p>
+    <p class="note">One active account per UTC calendar week if it called a
+    tool. The signing total counts completed hosted customer signing
+    operations, including recipient completions, not unique source files
+    or pages. It excludes owner and Desktop activity and is not backfilled.
+    Metrics contain no document contents, filenames, form values, or IP
+    addresses.</p>
     <p class="note"><a href="/files">Back to your files</a></p></div>"""
     return HTMLResponse(_STATS_PAGE.format(body=body))
 
@@ -909,7 +924,13 @@ class UserGate:
             auth = headers.get("authorization", "")
             token = auth[7:] if auth.startswith("Bearer ") else ""
             ctx = None
-            if token and token == TOKEN:
+            if OAUTH_STAGE is not None:
+                subject = await asyncio.to_thread(OAUTH_STAGE.authenticate, token)
+                if subject:
+                    user = users_mod.oauth_stage_account(OAUTH_STAGE.issuer, subject)
+                    root = users_mod.ensure_user_dirs(user["id"])
+                    ctx = dsm.set_user_context(user["id"], root, root)
+            elif token and token == TOKEN:
                 ctx = dsm.set_user_context("owner", "", WORKDIR)
             elif token:
                 user = users_mod.verify_token(token)
@@ -917,7 +938,12 @@ class UserGate:
                     root = users_mod.ensure_user_dirs(user["id"])
                     ctx = dsm.set_user_context(user["id"], root, root)
             if ctx is None:
-                resp = PlainTextResponse("unauthorized", status_code=401)
+                challenge = {}
+                if OAUTH_STAGE is not None:
+                    challenge["WWW-Authenticate"] = (
+                        f'Bearer resource_metadata="{OAUTH_STAGE.metadata_url}"'
+                    )
+                resp = PlainTextResponse("unauthorized", status_code=401, headers=challenge)
                 await resp(scope, receive, send)
                 return
             try:
@@ -928,12 +954,29 @@ class UserGate:
         await self.app(scope, receive, send)
 
 
+async def oauth_resource_metadata(request: Request):
+    if OAUTH_STAGE is None:
+        return PlainTextResponse("not found", status_code=404)
+    return JSONResponse(OAUTH_STAGE.metadata())
+
+
+async def oauth_stage_home(request: Request):
+    return PlainTextResponse(
+        "Document Signer staging. Connect using OAuth in Claude. Test files only.",
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"},
+    )
+
+
 app = Starlette(routes=[
     *portal.portal_routes(),
-    Route("/", root_page, methods=["GET"]),
+    Route("/.well-known/oauth-protected-resource/mcp", oauth_resource_metadata, methods=["GET"]),
+    Route("/.well-known/oauth-protected-resource", oauth_resource_metadata, methods=["GET"]),
+    Route("/", oauth_stage_home if OAUTH_STAGE is not None else root_page, methods=["GET"]),
     Route("/stats", stats_page, methods=["GET"]),
-    Route("/get-key", get_key_page, methods=["GET"]),
-    Route("/get-key", get_key_issue, methods=["POST"]),
+    *([] if OAUTH_STAGE is not None else [
+        Route("/get-key", get_key_page, methods=["GET"]),
+        Route("/get-key", get_key_issue, methods=["POST"]),
+    ]),
     Route("/d/{uuid}/{filename}", serve_download, methods=["GET"]),
     Route("/sign-font.ttf", sign_font, methods=["GET"]),
     Route("/icon-512.png", icon_file, methods=["GET"]),

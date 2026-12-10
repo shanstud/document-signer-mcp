@@ -183,6 +183,17 @@ def _note_activation(kind: str) -> None:
         pass
 
 
+def _count_completed_customer_pdf(user_id: str) -> None:
+    """Best-effort aggregate measurement, not part of writing the PDF."""
+    if not user_id or user_id == "owner":
+        return
+    try:
+        import stats as _stats_mod
+        _stats_mod.record_sign_success()
+    except Exception:
+        pass
+
+
 def _in_hosted_mode() -> bool:
     return bool(_CTX_USER_ID.get())
 
@@ -1702,7 +1713,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     result_text = _with_download(msg, output_path)
     # The signed file is written and the result built: this signing
     # SUCCEEDED (every failure path above raises). Note the first one.
-    _note_activation("sign")
+    if not _CTX_INTERNAL.get():
+        _note_activation("sign")
+        _count_completed_customer_pdf(current_user_id())
     # Preview image of the first signed page, alongside the text — skipped
     # silently when no renderer is available (see _preview_png).
     png = _preview_png(output_path, jobs[0]["page_idx"])
@@ -2715,6 +2728,7 @@ def _complete_request_locked(folder: str, typed_name: str, tz: str,
     data.update(status="signed", signed_at=time.time(), signed_name=typed_name, signer_tz=tz,
                 signature_kind="drawn" if drawn_png else "typed")
     save_request(folder, data)
+    _count_completed_customer_pdf(data.get("owner", ""))
     return data
 
 
