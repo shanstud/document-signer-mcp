@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.shanstud/document-signer -->
 
-**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://shanstud.github.io/document-signer/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
+**Sign, fill, merge and split PDFs by just asking your AI assistant — no Docusign account, no envelopes, no subscription.** Document Signer is an MCP server (connector) for Claude and other MCP-compatible assistants. It is the connector version of [Document Signer](https://documentsigner.online/), the free in-browser PDF signer, and the companion to the [Document Signer skill](https://github.com/shanstud/document-signer-skill).
 
 Free and open source (MIT).
 
@@ -28,7 +28,7 @@ There are two ways to run this server, and they are **not** the same on privacy.
 | Best for | The original Document Signer promise: *your document never leaves your device* | Using the connector in the cloud with nothing to install — bring your own free key |
 | Access | Runs on your machine | A free personal key from the [key page](https://mcp.documentsigner.online/get-key) — your files are private to your key |
 
-**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://mcp.documentsigner.online/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://mcp.documentsigner.online/mcp`; API key = your key), then upload PDFs at the [files page](https://mcp.documentsigner.online/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it. Two things are kept longer, and only when you ask for them: a signature you save with `save_my_signature` (until you delete it with `forget=true`), and a signature request made with `request_signature` (its document, for 72 hours, so the other person has time to sign — then it is deleted, signed or not).
+**About the hosted connector, plainly:** it is a real, free, multi-user service. Get a personal key at the [key page](https://mcp.documentsigner.online/get-key), add the connector in Claude (Settings → Connectors → Add custom connector; URL `https://mcp.documentsigner.online/mcp`; API key = your key), then upload PDFs at the [files page](https://mcp.documentsigner.online/files) — sign in there with your email and the same key. Every key gets its own isolated workspace: nobody else can list or open your files through the service. One honest exception, stated plainly: when a job finishes, the result includes a download link, and anyone who has that link can open it until it expires (one hour after creation) — a link presented with a *different* user's key is refused, but a link on its own is a bearer link, so share it the way you would share the file itself. Only the SHA-256 hash of your key is stored. Full details: [Privacy & terms](https://documentsigner.online/privacy/). Limits per user: 20 MB per file, 50 MB of workspace, 200 pages per operation, 60 tool calls per minute. A background sweep deletes uploads, download copies and generated outputs after 1 hour, whether or not anyone is using it. Two things are kept longer, and only when you ask for them: a signature you save with `save_my_signature` (until you delete it with `forget=true`), and a signature request made with `request_signature` (its document, for 72 hours, so the other person has time to sign — then it is deleted, signed or not).
 
 One honest qualification for the local mode: PDF processing happens on your machine. What you type to your AI assistant is handled by your AI provider as usual.
 
@@ -166,7 +166,7 @@ python3 tests/test_round6.py         # tool titles + behaviour annotations on ev
 
 ## Privacy & terms
 
-What the local and hosted versions collect, what happens to uploaded files, and how download links behave — in plain words: [Privacy & terms](https://shanstud.github.io/document-signer/privacy/).
+What the local and hosted versions collect, what happens to uploaded files, and how download links behave — in plain words: [Privacy & terms](https://documentsigner.online/privacy/).
 
 ## Feedback
 
