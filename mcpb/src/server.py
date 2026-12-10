@@ -52,7 +52,8 @@ Getting the document in (don't send the person to a portal):
   "Signature: ______________________________" and "Date: ____________________".
 - A file the person gave you in the chat: upload_file with its bytes
   (base64; for a large file send parts in order, with the SHA-256).
-- Otherwise list_files shows what they already uploaded.
+- If the file is already on their computer, use its full path. If you do not
+  have the path, ask them to attach the file or provide its path.
 
 Signing for the person:
 1. find_signature_spots to see the lines.
@@ -206,8 +207,8 @@ def _owner_workspace_key(path: str) -> str | None:
 
 def _resolve(path: str) -> str:
     """Resolve an INPUT path for the current caller: in hosted mode a
-    relative path is read against the caller's base directory (list_files
-    returns paths like "uploads/contract.pdf"). Absolute paths and local
+    relative path is read against the caller's base directory (for example,
+    "uploads/contract.pdf"). Absolute paths and local
     mode pass through unchanged."""
     base = _CTX_BASE.get()
     if path and not os.path.isabs(path):
@@ -578,7 +579,7 @@ def _record_download(root: str, uid: str, user_id: str, dest: str) -> None:
     uuid -> {user, created, file, path}. hosted_server.py's /d/ route reads
     this to enforce the 60-minute expiry from the recorded creation time and
     to know which user a copy belongs to (one user's files never appear in
-    another's list_files). Best-effort: a failed record write never breaks
+    another's workspace). Best-effort: a failed record write never breaks
     the tool call (the /d/ route falls back to the legacy on-disk layout
     for owner copies)."""
     try:
@@ -1081,8 +1082,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 given, the single-placement parameters are ignored.
 
     output_path: on the hosted connector, a BARE filename (e.g. "signed.pdf")
-    is fine — the file lands in your outputs/ folder and list_files shows it
-    there. Paths with directories must stay inside your own workspace.
+    is fine — the file lands in your outputs/ folder. Paths with directories must stay inside your own workspace.
 
     If the PDF's form fields are already filled in, they are flattened into
     the page before signing (the values become un-editable) and the result
