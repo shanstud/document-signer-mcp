@@ -15,7 +15,10 @@ proves the activation measurement end to end:
 - the owner-only /stats readout shows the right counts, including the
   "active in 2 or more separate weeks" derivation; anonymous visitors
   and regular user sessions are refused (403)
-- privacy: stats.json holds ONLY the counter; users.json gains only the
+- hosted signing counts complete PDFs, including recipient submissions;
+  failed, previewed, repeated-request, and owner signing do not count
+- weekly active accounts are unique within the current UTC ISO week
+- privacy: stats.json holds ONLY aggregate counters; users.json gains only the
   four activation fields — no filename, signer name or form value from
   any document ever lands in either file
 
@@ -275,6 +278,9 @@ async def main():
             check("failed fill did NOT set first_successful_fill_at",
                   "first_successful_fill_at" not in carol)
 
+            check("failed signing/filling do not count a signed document",
+                  load_stats(workdir).get("documents_signed_total", 0) == 0)
+
             # ---- successful sign / fill set their timestamps once ----
             async with session(token_c) as sc:
                 res = await call(sc, "sign_pdf",
@@ -314,9 +320,39 @@ async def main():
             check("second sign does NOT move first_successful_sign_at",
                   carol.get("first_successful_sign_at") == t_sign)
 
+            check("two successful signs, including repeat account, count twice",
+                  load_stats(workdir).get("documents_signed_total") == 2)
+
+            async with session(token_c) as sc:
+                out = await call(sc, "request_signature",
+                                 input_path="uploads/carol-contract.pdf",
+                                 signer_name="Test Recipient", anchor="Signature:")
+            token = re.search(r"/sign/([0-9a-f]{64})", out).group(1)
+            check("creating request does not add a signing",
+                  load_stats(workdir).get("documents_signed_total") == 2)
+            response = await http.post(BASE + "/sign/" + token, data={"name": "S", "agree": "1"})
+            check("invalid recipient submission does not add a signing",
+                  "done=1" not in response.headers.get("location", "")
+                  and load_stats(workdir).get("documents_signed_total") == 2)
+            response = await http.post(BASE + "/sign/" + token,
+                                       data={"name": "Test Recipient", "agree": "1", "tz": "UTC"})
+            check("successful recipient submission adds one signing",
+                  "done=1" in response.headers.get("location", "")
+                  and load_stats(workdir).get("documents_signed_total") == 3)
+            await http.post(BASE + "/sign/" + token,
+                            data={"name": "Test Recipient", "agree": "1", "tz": "UTC"})
+            check("resubmitting an already signed request does not count again",
+                  load_stats(workdir).get("documents_signed_total") == 3)
+
             # ---- owner activity creates no user record ----
             async with session(OWNER_TOKEN) as so:
                 await call(so, "list_files")
+                owner_result = await call(so, "sign_pdf", input_path=os.path.join(workdir, "sample-contract.pdf"),
+                                          output_path="owner-signed.pdf", name="Test Owner",
+                                          anchor="Signature:")
+            check("owner sign succeeds without adding a count",
+                  "Signed page" in owner_result
+                  and load_stats(workdir).get("documents_signed_total") == 3, owner_result[:100])
             check("still exactly 2 accounts after owner activity",
                   len(load_users(workdir)) == 2)
 
@@ -332,6 +368,10 @@ async def main():
             page = r.text
             check("stats: keys issued == 2",
                   stat_value(page, "Personal keys issued") == 2)
+            check("stats: active accounts for this week == 1",
+                  stat_value(page, "Active accounts this week (UTC)") == 1)
+            check("stats: document successes == 3",
+                  stat_value(page, "Documents signed since counting began") == 3)
             check("stats: accounts == 2",
                   stat_value(page, "Accounts on file") == 2)
             check("stats: keys with a tool call == 1",
@@ -357,12 +397,17 @@ async def main():
                 if u["email"] == "carol@example.com":
                     u["active_weeks"] = sorted(
                         set(u.get("active_weeks", [])) | {"2020-W01"})
+                else:
+                    u["active_weeks"] = ["2020-W01"]
             with open(os.path.join(workdir, "users.json"), "w") as f:
                 json.dump({"users": users}, f)
             r = await owner_client.get(BASE + "/stats")
             check("stats: keys active in 2+ weeks == 1 after planting",
                   stat_value(r.text,
                              "Keys active in 2 or more separate weeks") == 1)
+
+            check("older-only activity does not count in the current week",
+                  stat_value(r.text, "Active accounts this week (UTC)") == 1)
 
             # ---- privacy: nothing about documents in either store ----
             with open(os.path.join(workdir, "users.json")) as f:
@@ -371,11 +416,11 @@ async def main():
                 stats_text = f.read()
             for secret in (SIGN_NAME, FILL_VALUE, "carol-contract.pdf",
                            "carol-form.pdf", "carol-signed", "carol-filled",
-                           "Full name"):
+                           "Full name", "Test Recipient", token):
                 check(f"stores contain no trace of {secret!r}",
                       secret not in users_text and secret not in stats_text)
-            check("stats.json holds ONLY the counter",
-                  set(load_stats(workdir).keys()) == {"keys_issued_total"})
+            check("stats.json holds ONLY integer aggregate counters",
+                  load_stats(workdir) == {"keys_issued_total": 2, "documents_signed_total": 3})
             carol = user_for(workdir, "carol@example.com")
             allowed = {"id", "name", "email", "key_hash", "created",
                        "key_created", "first_tool_call_at",
