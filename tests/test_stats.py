@@ -203,9 +203,9 @@ async def main():
                   f"status={r.status_code}")
 
             # ---- key issuance counting ----
-            async def issue(name, email):
+            async def issue(name, email, current_key=""):
                 r = await http.post(BASE + "/get-key",
-                                    data={"name": name, "email": email})
+                                    data={"name": name, "email": email, "current_key": current_key})
                 m = re.search(r"(dsk_[A-Za-z0-9_\-]+)", r.text)
                 return r, (m.group(1) if m else None)
 
@@ -218,7 +218,7 @@ async def main():
             check("Dave issued a key", r.status_code == 200 and bool(token_d))
             check("second new email -> keys_issued_total == 2",
                   load_stats(workdir) == {"keys_issued_total": 2})
-            r, token_c2 = await issue("Carol C", "carol@example.com")
+            r, token_c2 = await issue("Carol C", "carol@example.com", token_c)
             check("re-issue gives Carol a fresh key",
                   r.status_code == 200 and bool(token_c2) and token_c2 != token_c)
             check("re-issue does NOT double-count",
