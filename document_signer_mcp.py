@@ -524,7 +524,24 @@ def _find_anchor_matches(page, anchor: str):
                     continue  # the label's own colon, e.g. anchor "Signature"
                 next_x = chars[j][1]
                 break
+            # Treat a nearby, continuous underscore run as a bounded field.
+            # Do not infer a field from punctuation, a distant table cell or
+            # vector rules that have no corresponding text coordinates.
+            j = last + 1
+            if j < len(chars) and chars[j][0] == ":":
+                j += 1
+            while j < len(chars) and chars[j][0] in " \t":
+                j += 1
+            fill_end_x = None
+            if j < len(chars) and 0 <= chars[j][1] - chars[last][2] <= 2.5 * fs:
+                first_fill = j
+                while j < len(chars) and chars[j][0] == "_" and (
+                        j == first_fill or abs(chars[j][1] - chars[j-1][2]) <= 2.0):
+                    j += 1
+                if j - first_fill >= 3:
+                    fill_end_x = chars[j-1][2]
             matches.append({
+                "fill_end_x": fill_end_x,
                 "end_x": chars[last][2],
                 "baseline_y": line[0]["y"],
                 "line": text.strip(),
@@ -989,8 +1006,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 on the same line, sized to fit beside it (width capped at
                 180 pts). A typed name is SHRUNK to fit the space beside the
                 label — it stops before the next label or text on the line
-                (a "Date:" field, say) and before the page edge; if it cannot
-                fit at a legible size the tool errors instead of letting it
+                (a "Date:" field, say), the end of a recognized underscore
+                field, and the page edge; if it cannot fit at a legible size
+                the tool errors instead of letting it
                 overprint anything. Matching is forgiving: case-insensitive
                 and whitespace-normalised, so "signature :" finds "Signature:".
                 If the anchor text is not found on the chosen page
@@ -1017,7 +1035,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 one the date would not fit beside — the date goes under
                 the signature instead and the result text says why.
                 Explicit x/y placement keeps the date under the
-                signature.
+                signature. A recognized underscore date field uses an
+                abbreviated month if needed. If neither format fits legibly,
+                the operation stops without writing a signed copy.
       date_anchor: label text for the DATE, e.g. "Date:" — the explicit
                 form of the automatic placement above. When given, the
                 date is stamped beside that label (on the signing page)
@@ -1138,7 +1158,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     date_str = ""
     if want_date or add_summary_page:
         _tzinfo(tz)  # raises a clear error for an unknown timezone name
-        date_str = _date_in_tz(tz).strftime("%d %B %Y")
+        signing_day = _date_in_tz(tz)
+        date_str = signing_day.strftime("%d %B %Y")
+        compact_date = signing_day.strftime("%d %b %Y")
 
     # ---- Build the job list: one job per signature to place ----
     jobs = []
@@ -1253,6 +1275,9 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             limit_x = page_w - ANCHOR_EDGE_MARGIN
             if chosen.get("next_x") is not None:
                 limit_x = min(limit_x, chosen["next_x"] - 6)
+            fill_end = chosen.get("fill_end_x") if x < 0 and y < 0 else None
+            if fill_end is not None:
+                limit_x = min(limit_x, fill_end - max(0, job["offset_x"]))
             avail_box = min(limit_x - px, ANCHOR_WIDTH_CAP)
             if signature_image:
                 if avail_box < 24:
@@ -1270,7 +1295,8 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             else:
                 try:
                     fs, text_w = _fit_typed(
-                        name, avail_box - 8,
+                        name, min(ANCHOR_WIDTH_CAP - 8,
+                                  avail_box - (4 if fill_end is not None else 8)),
                         f'beside "{job["anchor"]}" on page {job["page_idx"] + 1}')
                     job["font_size"] = fs
                     w, h = text_w + 8, fs * 1.3
@@ -1333,10 +1359,20 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             dlimit = float(reader.pages[pidx].mediabox.width) - 12
             if match.get("next_x") is not None:
                 dlimit = min(dlimit, match["next_x"] - 4)
+            actual_date, size = date_str, 11
+            fill_end = match.get("fill_end_x")
+            if fill_end is not None:
+                dlimit = min(dlimit, fill_end)
+                if dx + dw > dlimit:
+                    for candidate, pt in ((compact_date, 11), (compact_date, 10), (compact_date, 9)):
+                        candidate_width = _pm.stringWidth(candidate, "Helvetica", pt)
+                        if dx + candidate_width <= dlimit:
+                            actual_date, size, dw = candidate, pt, candidate_width
+                            break
             if dx + dw > dlimit:
                 return None
             return {"kind": "text", "x": dx, "y": match["baseline_y"] + 1.5,
-                    "text": date_str, "font": "Helvetica", "size": 11,
+                    "text": actual_date, "font": "Helvetica", "size": size,
                     "color": "#14213d", "page": pidx}
 
         placed = False
@@ -1366,6 +1402,11 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
             dchosen = dmatches[(date_anchor_index or 1) - 1]
             dop = _beside_op(pidx, dchosen)
             if dop is None:
+                if dchosen.get("fill_end_x") is not None:
+                    raise ValueError(
+                        f'The date cannot fit legibly on "{date_anchor}" on page {pidx + 1}. '
+                        "Nothing was signed. Choose a wider date field, confirm a different "
+                        "placement, or explicitly sign without the date.")
                 raise ValueError(
                     f'The date "{date_str}" does not fit beside '
                     f'"{date_anchor}" on page {pidx + 1} — it would run '
@@ -1374,7 +1415,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     f"under the signature instead.")
             date_ops.append(dop)
             date_note = (f'Date stamped beside "{date_anchor}" on page '
-                         f"{pidx + 1}: {date_str} (timezone {tz}).")
+                         f"{pidx + 1}: {dop['text']} (timezone {tz}).")
             date_where = f'beside "{date_anchor}"'
             placed = True
         elif x < 0 and y < 0:
@@ -1416,6 +1457,11 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                     continue
                 dop = _beside_op(pidx, dchosen[1])
                 if dop is None:
+                    if dchosen[1].get("fill_end_x") is not None:
+                        raise ValueError(
+                            f'The date cannot fit legibly on "Date:" on page {pidx + 1}. '
+                            "Nothing was signed. Preview a different x/y placement "
+                            "or explicitly sign without the date.")
                     auto_skip = (f'the date does not fit beside the "Date:" label '
                                  f"on page {pidx + 1}")
                     continue
@@ -1426,9 +1472,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 pages_txt = ", ".join(sorted({str(j["page_idx"] + 1) for j in beside_jobs},
                                              key=int))
                 where = "page" + ("s " if "," in pages_txt else " ") + pages_txt
+                rendered_dates = ", ".join(dict.fromkeys(op["text"] for op in date_ops))
                 date_note = (
                     f'Date stamped beside "Date:" on {where} '
-                    f"(label found automatically): {date_str} "
+                    f"(label found automatically): {rendered_dates} "
                     f"(timezone {tz}).")
                 date_where = 'beside "Date:" (found automatically)'
                 placed = True
@@ -1444,7 +1491,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                                      "size": 10, "color": "#333333",
                                      "page": job["page_idx"]})
                 date_note = (f'Date stamped beside "Date:" where a label was found '
-                             f"and under the other signatures: {date_str} "
+                             f"and under the other signatures: {', '.join(dict.fromkeys(op['text'] for op in date_ops))} "
                              f"(timezone {tz}).")
                 date_where = 'beside "Date:" where found, else under the signature'
                 placed = True
@@ -1535,7 +1582,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
                 lines.append(f"  WOULD FAIL: {job['fit_error']}")
         if date_ops:
             dop = date_ops[0]
-            lines.append(f"Date: \"{date_str}\" (timezone {tz}) would be "
+            lines.append(f"Date: \"{dop['text']}\" (timezone {tz}) would be "
                          f"stamped {date_where} on page {dop['page'] + 1} at "
                          f"x={dop['x']:.0f}, y={dop['y']:.0f}.")
             if auto_skip:
@@ -1625,9 +1672,10 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
     with open(output_path, "wb") as f:
         writer.write(f)
 
+    result_path = _shown(output_path)
     if placements:
         parts = [f"Signed {len(jobs)} placement(s) in {os.path.basename(input_path)} "
-                 f"-> {output_path} (visual signature only — not a certified "
+                 f"-> {result_path} (visual signature only — not a certified "
                  f"digital signature)" + flat_note]
         for job in jobs:
             parts.append(f'  page {job["page_idx"] + 1}: beside "{job["anchor"]}" '
@@ -1636,7 +1684,7 @@ def sign_pdf(input_path: str, output_path: str = "", name: str = "", signature_i
         msg = "\n".join(parts)
     else:
         job = jobs[0]
-        msg = (f"Signed page {job['page_idx'] + 1} of {n} -> {output_path} "
+        msg = (f"Signed page {job['page_idx'] + 1} of {n} -> {result_path} "
                f"(visual signature only — not a certified digital signature)")
         if job["anchor"]:
             msg += (f' — placed beside "{job["anchor"]}" (occurrence {job["chosen_no"]} '
@@ -2170,7 +2218,7 @@ def create_pdf(text: str, output_path: str, title: str = "", paper: str = "lette
                   "# Heading" / "## Subheading", "1. item" numbered lists,
                   "- item" bullets, **bold**, and a blank line between
                   paragraphs. Keep signature labels on their own lines, e.g.
-                  "Signature: ______________" and "Date: __________", so
+                  "Signature: ______________________________" and "Date: ____________________", so
                   sign_pdf can find them with anchor="Signature:".
     output_path:  e.g. "consent.pdf" — a bare name lands in your outputs/
     title:        optional document title for the PDF's metadata
