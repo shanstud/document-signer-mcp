@@ -12,8 +12,9 @@
    Verified over the wire (stdio tools/list), not just in-process.
 2. BUNDLE GAPS — mcpb/manifest.json declares icon.png and a
    privacy_policies array; mcpb/icon.png is a real 512x512 PNG;
-   mcpb/src/server.py stays byte-identical to document_signer_mcp.py.
-3. VERSION — 1.3.0 in server.json (+ OCI tag), both pyprojects and
+   the desktop bundle is also started directly to check the actual
+   advertised tools and guidance.
+3. VERSION — matching versions in server.json (+ OCI tag), both pyprojects and
    the bundle manifest.
 
 Run:  .venv/bin/python tests/test_round6.py
@@ -21,6 +22,7 @@ Run:  .venv/bin/python tests/test_round6.py
 import asyncio
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -94,6 +96,20 @@ async def stdio_main():
                     check_tool(by_name[name], title, hints)
 
 
+async def desktop_stdio_check(desktop_server, manifest_tools):
+    params = StdioServerParameters(command=sys.executable, args=[desktop_server])
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            init = await session.initialize()
+            tools = (await session.list_tools()).tools
+            check("Desktop tools match its manifest",
+                  {tool.name for tool in tools} == manifest_tools)
+            check("Desktop does not advertise the hosted-only list_files tool",
+                  "list_files" not in manifest_tools
+                  and "list_files" not in (init.instructions or "")
+                  and all("list_files" not in (tool.description or "") for tool in tools))
+
+
 def hosted_list_files_check():
     """list_files is registered by hosted_server.py; inspect it in a
     subprocess with the hosted env set, the way the hosted suites run."""
@@ -152,22 +168,21 @@ def main():
         check("icon.png is a PNG", data[:8] == b"\x89PNG\r\n\x1a\n")
         w, h = struct.unpack(">II", data[16:24])
         check("icon.png is 512x512", (w, h) == (512, 512), f"(got {w}x{h})")
-    with open(os.path.join(ROOT, "document_signer_mcp.py"), "rb") as f:
-        main_src = f.read()
-    with open(os.path.join(ROOT, "mcpb", "src", "server.py"), "rb") as f:
-        bundle_src = f.read()
-    check("mcpb/src/server.py byte-identical to document_signer_mcp.py",
-          main_src == bundle_src)
+    asyncio.run(desktop_stdio_check(os.path.join(ROOT, "mcpb", "src", "server.py"),
+                                    {tool["name"] for tool in mani["tools"]}))
 
-    print("== version 1.3.0 ==")
+    print("== version consistency ==")
     sj = json.load(open(os.path.join(ROOT, "server.json")))
-    check("server.json is 1.3.0", sj["version"] == "1.3.0")
-    check("server.json OCI tag is 1.3.0",
-          "document-signer-mcp:1.3.0" in json.dumps(sj))
+    version = sj["version"]
+    check("server.json specifies a release version",
+          bool(re.fullmatch(r"\d+\.\d+\.\d+", version)))
+    check("server.json OCI tag matches its version",
+          any(spec["identifier"].endswith(":" + version) for spec in sj["packages"]
+              if spec.get("registryType") == "oci"))
     for rel in ("pyproject.toml", "mcpb/pyproject.toml"):
         text = open(os.path.join(ROOT, rel)).read()
-        check(f"{rel} is 1.3.0", 'version = "1.3.0"' in text)
-    check("mcpb manifest is 1.3.0", mani["version"] == "1.3.0")
+        check(f"{rel} matches server.json", f'version = "{version}"' in text)
+    check("mcpb manifest version matches server.json", mani["version"] == version)
 
     print()
     if FAILURES:
