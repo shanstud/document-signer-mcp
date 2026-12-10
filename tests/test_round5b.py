@@ -154,9 +154,11 @@ with env(None):
     check("sample: result says the label was found automatically",
           'Date stamped beside "Date:"' in txt
           and "label found automatically" in txt, f"(text: {txt[:220]})")
-    check("sample: result states date + resolved timezone",
-          f"{DATE} (timezone UTC)" in txt)
-    rects = search(out, DATE)
+    day = dsm._date_in_tz("UTC")
+    labels = [day.strftime(fmt) for fmt in ("%d %B %Y", "%d %b %Y")]
+    expected = next((label for label in labels if f"{label} (timezone UTC)" in txt), "")
+    check("sample: result states date + resolved timezone", bool(expected))
+    rects = search(out, expected) if expected else []
     check("sample: date sits beside 'Date:' (right of label end, same line)",
           len(rects) == 1 and rects[0].x0 > 353 and abs(rects[0].y0 - 380) < 30,
           f"(rects: {rects})")

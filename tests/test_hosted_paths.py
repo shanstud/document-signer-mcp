@@ -113,6 +113,21 @@ def main():
                   "page(s)" in info and "Signature" in spots and "Signed" in signed)
             check("explicit output is placed under owner's workdir",
                   os.path.isfile(os.path.join(WORK, "outputs", "owner-handoff-signed.pdf")))
+            check("owner signing result uses only the short workspace key",
+                  "-> outputs/owner-handoff-signed.pdf " in signed and WORK not in signed,
+                  signed.splitlines()[0])
+            check("owner can inspect the exact returned signing key",
+                  "1 page(s)" in ds.pdf_info(signed.split("-> ", 1)[1].split(" (", 1)[0]))
+            os.makedirs(os.path.join(WORK, "outputs", "nested"))
+            multiple = text_of(ds.sign_pdf(
+                os.path.join(WORK, "outputs", "owner-handoff.pdf"),
+                os.path.join(WORK, "outputs", "nested", "owner-placements.pdf"),
+                name="Owner Test", placements=json.dumps([{"page": 1, "anchor": "Signature:"}]),
+                add_summary_page=False))
+            check("owner multi-placement result preserves a reusable nested key",
+                  "-> outputs/nested/owner-placements.pdf " in multiple and WORK not in multiple
+                  and "1 page(s)" in ds.pdf_info("outputs/nested/owner-placements.pdf"),
+                  multiple.splitlines()[0])
         except ValueError as e:
             check("owner short path chains through inspect, find and sign", False, str(e))
     finally:
