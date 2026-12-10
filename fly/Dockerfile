@@ -19,9 +19,9 @@
 
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY document_signer_mcp.py server.py hosted_server.py portal.py users.py stats.py ./
+COPY requirements.txt requirements-hosted.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-hosted.txt
+COPY document_signer_mcp.py server.py hosted_server.py portal.py users.py stats.py oauth_stage.py ./
 COPY assets ./assets
 COPY demo-files ./demo-files
 # Pristine copy of the demo files, kept outside the volume mount so the
