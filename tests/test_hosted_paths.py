@@ -94,6 +94,30 @@ def main():
     finally:
         ds.reset_user_context(tok)
 
+    # Owner's MCP_WORKDIR is demo-files/, but the hosted process runs one
+    # level above it. Chaining create -> inspect -> sign must accept the
+    # exact key returned by create_pdf and the documented outputs/ alias.
+    tok = ds.set_user_context("owner", "", WORK)
+    try:
+        created = ds.create_pdf(DOC, "owner-handoff.pdf")
+        check("owner create returns a reusable workspace key",
+              created.startswith("Created outputs/owner-handoff.pdf "), created[:120])
+        try:
+            info = ds.pdf_info("outputs/owner-handoff.pdf")
+            spots = ds.find_signature_spots("outputs/owner-handoff.pdf")
+            signed = text_of(ds.sign_pdf("outputs/owner-handoff.pdf",
+                                         "outputs/owner-handoff-signed.pdf",
+                                         name="Owner Test", anchor="Signature:", page="1",
+                                         add_summary_page=False))
+            check("owner short path chains through inspect, find and sign",
+                  "page(s)" in info and "Signature" in spots and "Signed" in signed)
+            check("explicit output is placed under owner's workdir",
+                  os.path.isfile(os.path.join(WORK, "outputs", "owner-handoff-signed.pdf")))
+        except ValueError as e:
+            check("owner short path chains through inspect, find and sign", False, str(e))
+    finally:
+        ds.reset_user_context(tok)
+
     if FAILURES:
         print(f"\n{len(FAILURES)} HOSTED-PATH TEST(S) FAILED")
         sys.exit(1)

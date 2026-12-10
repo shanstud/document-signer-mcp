@@ -126,8 +126,9 @@ def main():
                           os.path.join(WORK, "lists.pdf"))
     txt = PdfReader(os.path.join(WORK, "lists.pdf")).pages[0].extract_text()
     check("bullet lists render", "apple" in txt and "pear" in txt, lists[:60])
-    check("numbering continues across blank lines", "1. one" in txt and "2. two" in txt
-          and "3. three" in txt, txt)
+    # PDF extraction can put a newline between the list marker and its text.
+    normalized = " ".join(txt.split())
+    check("numbering continues across blank lines", "1. one 2. two 3. three" in normalized, txt)
     check("characters the PDF can't show are refused clearly",
           refused(ds.create_pdf, "Łukasz 王", os.path.join(WORK, "u.pdf"), contains="can't show"))
 
