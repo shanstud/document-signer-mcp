@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     with patch.object(ds, "_date_in_tz", return_value=datetime.date(2026, 12, 10)), \
             patch.object(ds, "_render_overlay", side_effect=capture):
-        src = draft("bounded", "_" * 22, "_" * 13)
+        src = draft("bounded", "_" * 22, "_" * 10)
         sign(src, "Claude Test")
         page = PdfReader(src).pages[0]
         sig = ds._find_anchor_matches(page, "Signature:")[0]
@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "10 Dec 2026" in PdfReader(src.with_suffix(".signed.pdf")).pages[0].extract_text()
 
         for explicit in (False, True):
-            short = draft(f"narrow-{explicit}", "_" * 32, "_" * 3)
+            short = draft(f"narrow-{explicit}", "_" * 32, "_" * 6)
             try:
                 sign(short, "Claude Test", **({"date_anchor": "Date:"} if explicit else {}))
             except ValueError as err:
