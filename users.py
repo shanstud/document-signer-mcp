@@ -5,7 +5,7 @@ Anyone can get a free personal API key from the /get-key page; the key is a
 bearer token for the /mcp endpoint and doubles as their /files portal login
 (email + key). Only the SHA-256 hash of each key is stored — the raw key is
 shown to the user exactly once, at issue time, and can never be recovered
-from the server. Re-issuing a key for an email revokes the previous one
+from the server. Re-issuing a key requires the current personal key and revokes the previous one
 (one active key per email); the user's id — and therefore their workspace
 folder — stays stable across re-issues.
 
@@ -90,10 +90,14 @@ def find_by_email(email: str) -> dict | None:
     return None
 
 
-def issue_key(name: str, email: str) -> tuple[dict, str]:
+class KeyReplacementDenied(ValueError):
+    """The request did not prove possession of the current personal key."""
+
+
+def issue_key(name: str, email: str, *, current_key: str = "") -> tuple[dict, str]:
     """Create (or re-key) the account for `email`. Returns (user, raw_token).
 
-    Re-issuing replaces the stored hash, which revokes the previous key;
+    Authenticated re-issuance replaces the stored hash and revokes the previous key;
     the user id (and workspace) is kept.
     """
     email = email.strip().lower()
@@ -105,6 +109,8 @@ def issue_key(name: str, email: str) -> tuple[dict, str]:
         data = _load()
         user = next((u for u in data["users"] if u.get("email") == email), None)
         if user is None:
+            if current_key:
+                raise KeyReplacementDenied()
             user = {
                 "id": "u_" + secrets.token_hex(6),
                 "name": name,
@@ -116,6 +122,8 @@ def issue_key(name: str, email: str) -> tuple[dict, str]:
             data["users"].append(user)
             is_new = True
         else:
+            if not current_key or not secrets.compare_digest(user.get("key_hash", ""), _hash(current_key)):
+                raise KeyReplacementDenied()
             user["name"] = name or user.get("name", "")
             user["key_hash"] = _hash(token)
             user["key_created"] = now

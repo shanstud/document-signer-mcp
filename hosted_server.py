@@ -296,6 +296,8 @@ async def get_key_page(request: Request):
     <input type="text" id="nm" name="name" required maxlength="120" autocomplete="name">
     <label class="field" for="em" style="margin-top:.8rem">Email</label>
     <input type="email" id="em" name="email" required autocomplete="email">
+    <label class="field" for="current-key" style="margin-top:.8rem">Current key (only if replacing a key)</label>
+    <input type="password" id="current-key" name="current_key" maxlength="128" autocomplete="off">
     <button type="submit" style="margin-top:1rem">Get started — free</button></form>
     <p class="small center" style="margin-top:.5rem">Takes 10 seconds: just your name and email.</p>
     <p class="small" style="margin-top:1rem">Your name and email are used only to issue and administer your key —
@@ -319,11 +321,20 @@ async def get_key_issue(request: Request):
         return _key_page("Almost there", "",
                          '<div class="card"><p class="err">Please give your name and a valid '
                          'email address.</p><p><a href="/get-key">Back to the form</a></p></div>', 400)
-    _user, token = users_mod.issue_key(name, email)
+    current_key = (form.get("current_key", "") or "").strip()
+    try:
+        if len(current_key) > 128:
+            raise users_mod.KeyReplacementDenied()
+        _user, token = users_mod.issue_key(name, email, current_key=current_key)
+    except users_mod.KeyReplacementDenied:
+        return _key_page("Could not issue a key", "",
+                         '<div class="card"><p class="err">To replace a key, enter the email and current personal key. '
+                         'If you lost it, verified self-service recovery is not yet available. '
+                         'No key was changed.</p><p><a href="/get-key">Back to the form</a></p></div>', 403)
     body = f"""
     <div class="card"><div class="step"><span class="num">1</span><div>
       <h3>Copy your key</h3>
-      <p class="small">Shown only once. Lost it? Come back for a new one (that replaces this one).</p>
+      <p class="small">Shown only once. Keep it somewhere safe. You need this key to replace it.</p>
       <div class="keybox" id="keybox">{html.escape(token)}</div>
       <button type="button" class="secondary" onclick="copyText('keybox', this, 'Key copied ✓')">Copy key</button>
     </div></div></div>

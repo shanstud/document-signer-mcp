@@ -226,9 +226,9 @@ async def main():
             check("GET /get-key serves the form", page.status_code == 200
                   and 'name="email"' in page.text)
 
-            async def issue(name, email):
+            async def issue(name, email, current_key=""):
                 r = await http.post(BASE + "/get-key",
-                                    data={"name": name, "email": email})
+                                    data={"name": name, "email": email, "current_key": current_key})
                 m = re.search(r"(dsk_[A-Za-z0-9_\-]+)", r.text)
                 return r, (m.group(1) if m else None)
 
@@ -402,7 +402,15 @@ async def main():
                   texts[-1][:120])
 
             # ---- re-issue revokes the old key, workspace survives ----
-            r, token_a2 = await issue("Alice A", "alice@example.com")
+            state_path = os.path.join(workdir, "users.json")
+            before = open(state_path).read()
+            for credential in ("", token_b):
+                r, denied = await issue("Alice A", "alice@example.com", credential)
+                check("unverified replacement rejected with no credential returned",
+                      r.status_code == 403 and denied is None)
+            check("unverified replacement leaves existing accounts unchanged",
+                  open(state_path).read() == before)
+            r, token_a2 = await issue("Alice A", "alice@example.com", token_a)
             check("re-issue returns a fresh key", bool(token_a2) and token_a2 != token_a)
             resp = await http.post(BASE + "/mcp", headers={"Authorization": f"Bearer {token_a}"},
                                    json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
