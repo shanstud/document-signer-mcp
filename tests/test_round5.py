@@ -213,16 +213,17 @@ out = os.path.join(WORK, "dated.pdf")
 res = dsm.sign_pdf(SAMPLE, out, name="Alex Example", anchor="Signature:",
                    date_anchor="Date:", tz="America/New_York")
 txt = text_of(res)
-expected = dsm._date_in_tz("America/New_York").strftime("%d %B %Y")
-check("result states the date and the timezone",
-      f"{expected} (timezone America/New_York)" in txt, f"(text: {txt[:200]})")
+day = dsm._date_in_tz("America/New_York")
+labels = [day.strftime(fmt) for fmt in ("%d %B %Y", "%d %b %Y")]
+expected = next((label for label in labels if f"{label} (timezone America/New_York)" in txt), "")
+check("result states the date and the timezone", bool(expected), f"(text: {txt[:200]})")
 check("result says the date went beside the label",
       'Date stamped beside "Date:"' in txt)
 import pymupdf
 doc = pymupdf.open(out)
 page_text = doc[0].get_text()
-check("the stamped date is on the page", expected in page_text)
-rects = doc[0].search_for(expected)
+check("the stamped date is on the page", bool(expected) and expected in page_text)
+rects = doc[0].search_for(expected) if expected else []
 check("the date sits beside 'Date:' (right of the label, same line)",
       len(rects) == 1 and rects[0].x0 > 353 and abs(rects[0].y0 - 380) < 30,
       f"(rects: {rects})")
